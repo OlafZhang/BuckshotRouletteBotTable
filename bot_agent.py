@@ -251,12 +251,21 @@ def resolve_game(explicit: str | None) -> str:
     return found
 
 
-def agent_state_path(game: str) -> str:
-    return os.path.join(game, AGENT_STATE_NAME)
+def channel_dir() -> str:
+    """agent 通道文件所在目录。
+
+    driver 现在把观察/动作写到 runtime 的 bot_table_dir（工作区），CLI 也读写这里，
+    这样 wait/act 只需要工作区权限，不必越权写游戏安装目录。
+    """
+    return BASE
 
 
-def agent_action_path(game: str) -> str:
-    return os.path.join(game, AGENT_ACTION_NAME)
+def agent_state_path(game: str | None = None) -> str:
+    return os.path.join(channel_dir(), AGENT_STATE_NAME)
+
+
+def agent_action_path(game: str | None = None) -> str:
+    return os.path.join(channel_dir(), AGENT_ACTION_NAME)
 
 
 # ---------------------------------------------------------------- 开桌 / 收桌
@@ -342,7 +351,8 @@ def cmd_play(args: argparse.Namespace) -> int:
         print("  可能是：① 游戏进程仍在后台占用 exe；")
         print("          ② 目录需要管理员权限（如 Program Files）；")
         print("          ③ 当前会话/沙箱限制了该目录写入 —— 表现为读得到、写不了，errno 13。")
-        print("  如果是 ③，别去查游戏进程，先放宽该目录的写权限。")
+        print("  如果是 ③，用带 danger-full-access 的会话执行 play/stop（或把游戏目录加入可写白名单）。")
+        print("  wait/status 只读，可以在工作区沙箱内跑；通道文件也已经挪到工作区。")
         return 2
 
     total = int(args.total)
@@ -382,10 +392,11 @@ def cmd_play(args: argparse.Namespace) -> int:
     br_patch_tool.apply_patches(exe, mp_debugging=True, skip_intro=False)
     merge_override_cfg(game)
     for name in (AGENT_STATE_NAME, AGENT_ACTION_NAME, AGENT_STATE_NAME + ".tmp", AGENT_ACTION_NAME + ".tmp"):
-        remove_quietly(os.path.join(game, name))
+        remove_quietly(os.path.join(channel_dir(), name))
+        remove_quietly(os.path.join(game, name))  # 旧版本把通道写在游戏目录，顺手清掉
 
     proc = subprocess.Popen([exe], cwd=game)
-    hud_pid = 0 if args.no_hud else _launch_hud(game, int(proc.pid))
+    hud_pid = 0 if args.no_hud else _launch_hud(int(proc.pid))
     save_session({
         "game": game,
         "exe": exe,
@@ -446,14 +457,17 @@ def _pythonw() -> str:
     return exe
 
 
-def _launch_hud(game: str, game_pid: int) -> int:
-    """拉起战况悬浮窗（独立进程），返回它的 PID；失败就静默跳过。"""
+def _launch_hud(game_pid: int) -> int:
+    """拉起战况悬浮窗（独立进程），返回它的 PID；失败就静默跳过。
+
+    HUD 快照现在写在 bot_table_dir（工作区），所以传的是工作区而不是游戏目录。
+    """
     runner = os.path.join(BASE, "hud_runner.py")
     if not os.path.exists(runner):
         return 0
     try:
         proc = subprocess.Popen(
-            [_pythonw(), runner, "--game", game, "--pid", str(game_pid)],
+            [_pythonw(), runner, "--state-dir", BASE, "--pid", str(game_pid)],
             cwd=BASE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -521,6 +535,13 @@ def restore_game(game: str, exe: str) -> list[str]:
         err = remove_quietly(os.path.join(game, name))
         if err:
             errors.append(f"{name}：{err}")
+    # 通道/HUD 现在都落在工作区；旁观流水故意保留，供事后复盘。
+    for name in (
+        AGENT_STATE_NAME, AGENT_ACTION_NAME,
+        AGENT_STATE_NAME + ".tmp", AGENT_ACTION_NAME + ".tmp",
+        HUD_STATE_NAME, HUD_STATE_NAME + ".tmp",
+    ):
+        remove_quietly(os.path.join(channel_dir(), name))
     return errors
 
 
@@ -548,13 +569,6 @@ def _fmt_table(table: list[dict]) -> str:
         pos = int(row.get("pos") or 0) + 1
         out.append(f"{pos}:{mark}" + (f"({extra})" if extra else ""))
     return " ".join(out)
-
-
-ITEM_KEYS = {
-    "handsaw", "saw", "magnifier", "glass", "jammer", "cigarettes",
-    "cigarette", "smoke", "beer", "phone", "adrenaline", "adrenalin",
-    "inverter", "remote",
-}
 
 
 def parse_step(text: str) -> dict:
@@ -716,7 +730,10 @@ def cmd_wait(args: argparse.Namespace) -> int:
             stage = str(st.get("stage") or "对枪中")
             last_stage = stage
             my_turn = bool(st.get("your_turn", True)) or args.any
-            if my_turn and stage == "对枪中" and (ready <= 0 or args.now) and seq != printed_seq and seq > start_seq:
+            # --any 也要放宽阶段过滤：装填 / 分发道具时同样能看快照，
+            # 否则文档说的「对手回合也能打印」在这两个阶段会失效。
+            stage_ok = stage == "对枪中" or args.any
+            if my_turn and stage_ok and (ready <= 0 or args.now) and seq != printed_seq and seq > start_seq:
                 if args.json:
                     print(json.dumps(st, ensure_ascii=False, indent=2))
                 else:
@@ -841,6 +858,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if running:
         print(f"会话：运行中（PID {sess.get('pid')}，模式 {sess.get('mode')}）")
+    elif sess:
+        print(f"会话：上次残留（PID {sess.get('pid')} 已退出），play 会覆盖")
     else:
         print("会话：没有在跑的对局")
     print(f"游戏：{game}")

@@ -1,5 +1,12 @@
 """Contrast test: old (>=) vs new (== with exact count) inference guard."""
 
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 UNKNOWN, LIVE, BLANK = 0, 1, 2
 
 
@@ -68,3 +75,8 @@ for name, tbl, truth, live, blank in CASES:
     print("%-46s %8d %8d" % (name, o, n))
 print("-" * 66)
 print("%-46s %8d %8d" % ("TOTAL", ot, nt))
+
+if nt > 0:
+    print("\nFAIL：新版推断把 %d 个未知位标错，回归测试不通过" % nt)
+    raise SystemExit(1)
+print("\nOK：新版推断没有新增错误标注")

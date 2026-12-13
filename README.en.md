@@ -139,10 +139,10 @@ Item keys: `handsaw` `magnifier` `jammer` `cigarettes` `beer` `phone` `adrenalin
 
 ### Spectate a match and review it afterwards
 
-The driver writes the whole match's event stream, one line at a time, into `BotTableSpectate.jsonl` in the game folder — **including matches you play yourself**, with no agent hand-over and regardless of whether the HUD panel is open. `spectate_watch.py` turns that file into something readable in real time:
+The driver writes the whole match's event stream, one line at a time, into `BotTableSpectate.jsonl` in the BotTable folder (the workspace) — **including matches you play yourself**, with no agent hand-over and regardless of whether the HUD panel is open. `spectate_watch.py` turns that file into something readable in real time:
 
 ```bash
-python spectate_watch.py            # follow the default log
+python spectate_watch.py            # follow the default log in the BotTable folder
 python spectate_watch.py "<path>"    # follow another log
 ```
 
@@ -150,7 +150,7 @@ python spectate_watch.py "<path>"    # follow another log
 [open] human at s0 (controller human)
 [Bots] s1=Blinky, s2=Pinky, s3=Inky
 
-  [R1] round 1 loaded: 4 live 2 blank
+  [R1] match 1 · load 1: 4 live 2 blank
   [R1] Inky fires at olafzhang  (P(live)=1)
   [R1] olafzhang takes 1 damage (4->3, hit by Inky)
   [R1] Blinky uses inverter (blank -> live)
@@ -166,7 +166,7 @@ Caveats:
 
 - The file is **truncated and rewritten** on every new match, so it holds one match; copy it beforehand if you want to keep it
 - Each event is flushed and closed immediately, so nothing already logged is lost even if the game crashes mid-match
-- A human's shot and a human drinking beer are indistinguishable and both recorded as "fires"
+- A human's shot and a human drinking beer are indistinguishable and both recorded as "fires"; a bot drinking beer is recorded as "drinks beer, discards a …"
 
 The full field reference for agents lives in section 3.6 of [AGENTS.md](AGENTS.md).
 
@@ -354,7 +354,7 @@ The pickup window is deliberately generous: an earlier build waited 1.75 s and o
 
 ### 06 · How an external agent plugs in
 
-There is no network port and no debug console. The external agent talks through **two json files**, the same trick as the spectator HUD:
+There is no network port and no debug console. The external agent talks through **two json files**, the same trick as the spectator HUD. They live in the BotTable folder by default (`bot_table_dir` in the runtime config), not in the game install directory:
 
 ```
 BotTableAgentState.json   game writes → agent reads: what I see, what I may do, my seq

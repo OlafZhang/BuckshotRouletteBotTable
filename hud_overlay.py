@@ -66,6 +66,29 @@ def _apply_clickthrough_styles(win: tk.Toplevel) -> None:
         pass
 
 
+def pid_alive(pid: int) -> bool:
+    """进程是否还活着（用于游戏退出后自动收掉悬浮窗）。"""
+    if pid <= 0:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except Exception:
+            return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        code = ctypes.c_ulong(0)
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259
+    except Exception:
+        return False
+
+
 def _get_foreground_game_rect(game_pid: int) -> tuple[int, int, int, int] | None:
     """若当前前台窗口属于 game_pid，返回其客户区屏幕坐标 (left, top, right, bottom)；否则返回 None。"""
     if sys.platform != "win32" or game_pid <= 0:
@@ -478,6 +501,10 @@ class SpectatorHudOverlay(tk.Toplevel):
         if self._closed:
             return
         try:
+            # 游戏进程已经退出：没必要再等 stop，直接收掉面板。
+            if not self.force_show and not pid_alive(self.game_pid):
+                self.close()
+                return
             # 1. 读取最新快照
             if os.path.exists(self.state_path):
                 mt = os.path.getmtime(self.state_path)

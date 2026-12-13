@@ -955,7 +955,8 @@ class Launcher(tk.Tk):
         # 仅纯观战模式启动原生高 DPI 鼠标穿透悬浮窗
         self._close_hud_overlay()
         if spectating and self.proc is not None:
-            self.hud_overlay = SpectatorHudOverlay(self, self.game, self.proc.pid)
+            # HUD 快照落在 bot_table_dir（工作区），不在游戏目录
+            self.hud_overlay = SpectatorHudOverlay(self, BASE, self.proc.pid)
 
         names = "、".join(b["persona"] for b in bots)
         desc = f"纯观战 {total} 人局（{names}）" if spectating else f"{total} 人局：你 + {names}"
@@ -970,15 +971,13 @@ class Launcher(tk.Tk):
             self.hud_overlay = None
 
     def _cleanup_hud_files(self) -> None:
-        if not self.game:
-            return
         for fname in (HUD_STATE_NAME, HUD_STATE_NAME + ".tmp"):
-            fp = os.path.join(self.game, fname)
-            if os.path.exists(fp):
-                try:
-                    os.remove(fp)
-                except Exception:
-                    pass
+            for fp in (os.path.join(BASE, fname), os.path.join(self.game, fname) if self.game else ""):
+                if fp and os.path.exists(fp):
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
 
     def _watch_game(self) -> None:
         if self.proc is None:

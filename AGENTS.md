@@ -18,6 +18,13 @@ python bot_agent.py status
 
 > 游戏必须安装在本机，并且当前没有在运行。补丁、还原都由 CLI 自动处理，不要手动改游戏目录。
 
+### 0.1 权限边界（DSH 沙箱下怎么跑）
+
+- 通道文件（`BotTableAgentState.json` / `BotTableAgentAction.json`）、HUD 快照、旁观流水现在都写在**本工作区**，所以 `wait` / `act` / `status` / `spectate_watch.py` 只需要工作区权限，可以在 `workspace-write` 沙箱里直接跑。
+- `play` / `stop` 仍必须写游戏目录（exe 补丁、`override.cfg`、`BotTableRuntime.json`）。在 `workspace-write` 下会报「游戏主程序当前不可写 … ③」；用一次 `danger-full-access` 执行这两条，或把游戏目录加入可写白名单。
+- 游戏进程由 `play` 拉起；如果它写不了工作区里的通道文件，说明 `play` 是以受限令牌启动的，改用越权会话重开即可。
+- 如果看到 `__pycache__\...pyc: Permission denied`，那是本机 ACL 残留（工作区被标了低完整性），不影响功能；用 `python -B` 或设 `PYTHONDONTWRITEBYTECODE=1` 可消掉这行噪音。
+
 ---
 
 ## 1. 最短路径（打完一局）
@@ -173,7 +180,8 @@ python bot_agent.py play --rules rules.json
 - **你上一手**：上一枪/上一口啤酒的实际结果（实弹还是空包，以及这一发的来源）
 - **上一场赢家**：每场结算时事件流会写「第 N 场结束：X 获胜」，下一场开局时 `wait` 也会带一行「上一场赢家：sN」
 - **对局结束**：整局打完时 `wait` 会直接打印「对局结束（最后一场赢家是 sN）」，退出码 0，不会一直等到超时
-- `--json` 输出原始字段，`--any` 允许在对手回合也打印快照
+- `--json` 输出原始字段；`--any` 允许在对手回合、装填/分发道具阶段也打印快照
+- `--now` 跳过「还在播动画」的等待，立刻拿当前快照（此时 `ready_in_ms` 可能仍大于 0）
 
 ### 3.2 弹序表
 
@@ -193,7 +201,7 @@ python bot_agent.py play --rules rules.json
 - **逆变器不写值**：翻几次都只累加 `翻N`，表里的原始状态不动。判断"这一发实际是什么"看 `下一发确认`（放大镜/电话证实过的）或 `下一发推断`（按配比推的），两者都会把翻转次数算进去
 - **退弹也进表**：啤酒退掉的那一发会从表里移除，并在事件里记成「喝啤酒，退掉一发实弹/空包」
 - **推断是实时刷新的**：某一轮只剩实弹（或只剩空包）时，表里剩下的 `?` 会立刻标成对应值，来源记为 `(推)`
-- **推断会被校准**：实际打出的弹和表里记的不一致时，驱动会把这一场的已知弹位清空，避免拿错表继续打（也会在「这一手之间」留一条提示）
+- **推断会被校准**：驱动自己发起的动作打出的弹与表里记的不一致时，会清空该座位的已知弹位；如果表里的已知数与 belief 计数矛盾（例如被人类动作扣减过），也会自愈清空。两种情况都会在「这一手之间」留一条提示
 - **`确认` 和 `推断` 不是一回事**：`下一发确认：实弹（放大镜看到）` 是事实，可以照此下注；`下一发推断：实弹（按配比推算，未证实）` 只是按剩余配比推出来的，可能被下一发推翻。推断只在某一类弹全部定位后才出现，计数对不上时驱动直接报「未知」，不硬猜
 
 ### 3.3 `act` 单动作
@@ -230,31 +238,33 @@ python bot_agent.py act plan "use beer" "pickup" "shoot 2" "pass"
 
 ### 3.6 旁观一局：事件流水落盘
 
-驱动会把整局的事件流水逐行写进游戏目录的 `BotTableSpectate.jsonl`，**人类自己玩的局也记**——这条通道不依赖 agent 接管，也不依赖右上角 HUD 是否开着。
+驱动会把整局的事件流水逐行写进**工作区**的 `BotTableSpectate.jsonl`（runtime 里的 `bot_table_dir`），**人类自己玩的局也记**——这条通道不依赖 agent 接管，也不依赖右上角 HUD 是否开着。
 
 ```bash
-python spectate_watch.py                    # 实时跟读，把 jsonl 转成可读事件流
-python spectate_watch.py "<其他日志路径>"     # 指定别的日志
+python spectate_watch.py                    # 跟读工作区里的默认日志
+python spectate_watch.py "<其他日志路径>"     # 指定别的日志（例如旧版留在游戏目录的那份）
 ```
 
 每行一个 JSON：
 
 ```jsonc
 {"t":123,"kind":"open","human_seat":0,"human_controller":"human","bots":[{"seat":1,"persona":"Blinky"}],"rounds":3}
-{"t":456,"r":0,"text":"第 1 场装填：4 实 2 空"}
+{"t":456,"r":0,"text":"第 1 场 · 第 1 轮装填：4 实 2 空"}
 {"t":789,"r":0,"text":"Blinky 开枪 → olafzhang  (P实=0.5)"}
 {"t":800,"r":0,"text":"olafzhang 受到 1 点伤害（4→3，被 Blinky 打中）"}
 ```
 
-- `kind: "open"` 是表头，每次开桌写一次，记下人类坐哪、对手是谁、总共几场
+- `kind: "open"` 是表头，每次开桌写一次，记下人类坐哪、对手是谁、总共几场（`rounds` 是实际场数，不再是 0）
+- 表头每次开桌都会变，`spectate_watch.py` 据此判断新的一局，不会因为「新局比旧局长」而错位
 - 之后每条事件一行：`r` 是场次索引（从 0 起），`text` 是战况文本
+- 装填事件带「第 k 轮」；一场最多 4 轮，同一场的 4 次装填不会再都写成「第 1 场装填」
 - 事件里的 `P实=` 是**当时这个 bot 的后验概率**，复盘决策靠它
 - 每条写完即关文件，游戏中途崩掉也不丢已经记下的部分
 - **每次开桌会截断重写**，一局一个文件；要留档就提前复制一份
 
 有了这份流水就能做三件事：查某个 bot 在什么概率下开的枪、查伤害到底是谁打的、按性格设定审计 bot 有没有反常行为。
 
-> 人类的开枪和退弹也会被记成 `<名字> 打出 实弹/空包`（驱动用「当前回合座位」反推开枪者，因为拦不到人类走原版 UI 发的请求包）。区分不出人类是开枪还是喝了啤酒，统一记作「打出」。
+> 人类的开枪和退弹也会被记成 `<名字> 打出 实弹/空包`（驱动用「当前回合座位」反推开枪者，因为拦不到人类走原版 UI 发的请求包）。人类喝啤酒仍统一记作「打出」；Bot 自己的啤酒现在会记成「喝啤酒，退掉一发…」。
 
 ---
 
@@ -262,9 +272,9 @@ python spectate_watch.py "<其他日志路径>"     # 指定别的日志
 
 - **一局结束一定 `stop`**：它会关游戏并把 exe、`override.cfg`、临时 json 全部还原
 - 如果 `stop` 失败或进程卡死：`python br_patch_tool.py restore "<游戏目录>\Buckshot Roulette.exe"`
-- 同一时间只能有一局；`play` 会拒绝在已有会话时再开
+- 不会同时开两局：会话 PID 仍存活时 `play` 拒绝；上次进程已退出时允许新开（`status` 会显示「上次残留」）
 - 不要用启动器（`bot_launcher.pyw`）和 CLI 同时开桌
-- 不要手动编辑游戏目录里的 `BotTableRuntime.json`、`BotTableAgentState.json`、`BotTableAgentAction.json`
+- 不要手动编辑游戏目录里的 `BotTableRuntime.json`；通道文件 `BotTableAgentState.json` / `BotTableAgentAction.json` 现在在工作区，同样不要手改
 
 自检：
 
@@ -291,9 +301,11 @@ BotTable
 └── presets.json          规则预设与最近使用
 ```
 
-游戏与 CLI 之间靠游戏目录里的两个 json 通信：
+游戏与 CLI 之间靠两个 json 通信，默认都落在**工作区**（runtime 里的 `bot_table_dir`）：
 
 - `BotTableAgentState.json`：游戏写、你读（局面 + `seq`）
 - `BotTableAgentAction.json`：你写、游戏读（动作 + 同一个 `seq`）
+
+同一目录下还有 `BotTableHud.json`（面板快照）和 `BotTableSpectate.jsonl`（复盘流水）。只有 `BotTableRuntime.json`、`override.cfg` 和 exe 补丁仍留在游戏目录。
 
 节奏表（毫秒，可在 `--pacing` 里覆盖）：`action` 3000–5000、`grab` 2000–3200、`pickup` 2800–3800、`secondary` 3000–5000。慢是故意的：每个动作都要等抬箱、落箱、举枪、上膛的动画播完。

@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "selected_name": "不查不回血",
+  "selected_name": "原版标准规则",
   "working_config": {
     "number_of_rounds": 3,
-    "skipping_intro": false,
+    "skipping_intro": true,
     "round_property_array": [
       {
         "round_index": 0,
-        "starting_health": 3,
+        "starting_health": -1,
         "item_properties": [
           {
             "item_id": 1,
@@ -19,7 +19,7 @@
             "item_id": 2,
             "max_per_player": 2,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 3,
@@ -31,7 +31,7 @@
             "item_id": 4,
             "max_per_player": 1,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 5,
@@ -43,11 +43,11 @@
             "item_id": 6,
             "max_per_player": 8,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 8,
-            "max_per_player": 2,
+            "max_per_player": 4,
             "max_on_table": 32,
             "is_ingame": true
           },
@@ -61,7 +61,7 @@
             "item_id": 10,
             "max_per_player": 1,
             "max_on_table": 2,
-            "is_ingame": false
+            "is_ingame": true
           }
         ],
         "shell_load_properties": [
@@ -93,7 +93,7 @@
       },
       {
         "round_index": 1,
-        "starting_health": 3,
+        "starting_health": -1,
         "item_properties": [
           {
             "item_id": 1,
@@ -105,7 +105,7 @@
             "item_id": 2,
             "max_per_player": 2,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 3,
@@ -117,7 +117,7 @@
             "item_id": 4,
             "max_per_player": 1,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 5,
@@ -129,11 +129,11 @@
             "item_id": 6,
             "max_per_player": 8,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 8,
-            "max_per_player": 2,
+            "max_per_player": 4,
             "max_on_table": 32,
             "is_ingame": true
           },
@@ -147,7 +147,7 @@
             "item_id": 10,
             "max_per_player": 1,
             "max_on_table": 2,
-            "is_ingame": false
+            "is_ingame": true
           }
         ],
         "shell_load_properties": [
@@ -179,7 +179,7 @@
       },
       {
         "round_index": 2,
-        "starting_health": 3,
+        "starting_health": -1,
         "item_properties": [
           {
             "item_id": 1,
@@ -191,7 +191,7 @@
             "item_id": 2,
             "max_per_player": 2,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 3,
@@ -203,7 +203,7 @@
             "item_id": 4,
             "max_per_player": 1,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 5,
@@ -215,11 +215,11 @@
             "item_id": 6,
             "max_per_player": 8,
             "max_on_table": 32,
-            "is_ingame": false
+            "is_ingame": true
           },
           {
             "item_id": 8,
-            "max_per_player": 2,
+            "max_per_player": 4,
             "max_on_table": 32,
             "is_ingame": true
           },
@@ -233,7 +233,7 @@
             "item_id": 10,
             "max_per_player": 1,
             "max_on_table": 2,
-            "is_ingame": false
+            "is_ingame": true
           }
         ],
         "shell_load_properties": [

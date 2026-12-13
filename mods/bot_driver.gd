@@ -81,6 +81,13 @@ var _shot_target := -1           # 最近一次开枪的目标
 var _shot_at := 0
 var _shot_kind := ""             # "shot" | "beer"
 var _eject_by := -1              # 最近一颗被打出/退掉的弹归属
+var _eject_pending_socket := -1  # 驱动刚发出的动作座位（等游戏退弹确认，消费一次即清）
+var _eject_pending_kind := ""    # "shot" | "beer"
+var _eject_pending_at := 0
+var _last_steal_iid := 0         # 最近一次肾上腺素偷到的道具 id（用于区分「偷走」与「使用」逆变器）
+var _last_steal_at := 0
+var _load_seq := 0               # 本场内第几轮装填（1 起，用于把 4 轮装填写清楚）
+var _load_pending_at := 0        # 配比包未到齐时的首次等待时间（超时兜底，避免整局不更新 belief）
 var _last_eject_sig := ""        # 上一发「打出」事件的签名，用来去掉重复记录
 var _last_eject_at := 0
 var _eject_target := -1
@@ -151,7 +158,7 @@ func _ready() -> void:
 	_setup_agent()
 	_hud_active = bool(cfg.get("human_autopilot", false)) or _agent_enabled
 	if _hud_active:
-		var base_dir := OS.get_executable_path().get_base_dir()
+		var base_dir := _data_dir()
 		_hud_state_path = base_dir.path_join(HUD_STATE_NAME)
 		_hud_tmp_path = base_dir.path_join(HUD_STATE_NAME + ".tmp")
 		_write_hud_state(true)
@@ -201,13 +208,23 @@ func _pace_ms(kind: String) -> int:
 	return randi_range(lo, hi)
 
 
+## agent 通道 / 旁观流水 / HUD 快照统一落在工作区（bot_table_dir）。
+## 这样外部 agent 只读写工作区就能接管，不必越权写游戏安装目录；
+## 只有 exe 补丁、override.cfg、BotTableRuntime.json 仍必须写游戏目录。
+func _data_dir() -> String:
+	var dir := String(cfg.get("bot_table_dir", "")).strip_edges()
+	if dir != "":
+		return dir
+	return OS.get_executable_path().get_base_dir()
+
+
 ## 若这份配置把主视角座位交给外部 agent，就准备好观察 / 动作两个数据文件。
 func _setup_agent() -> void:
 	if String(cfg.get("human_controller", "human")) != "external":
 		return
 	_agent_seat = int(cfg.get("human_seat", 0))
 	_agent_timeout_ms = clampi(int(cfg.get("agent_timeout_ms", 45000)), 3000, 600000)
-	var base_dir := OS.get_executable_path().get_base_dir()
+	var base_dir := _data_dir()
 	_agent_state_path = base_dir.path_join(AGENT_STATE_NAME)
 	_agent_action_path = base_dir.path_join(AGENT_ACTION_NAME)
 	if FileAccess.file_exists(_agent_action_path):
@@ -613,9 +630,6 @@ func _table_infer(s: int) -> void:
 	var t := _table_of(s)
 	if t.is_empty():
 		return
-	for it in t:
-		if int(it["flipped"]) % 2 == 1:
-			return
 	var b := _belief_of(s)
 	var live := int(b["live"])
 	var blank := int(b["blank"])
@@ -630,11 +644,25 @@ func _table_infer(s: int) -> void:
 				known_blank += 1
 			_:
 				unknown += 1
-	if unknown <= 0:
+	var any_flipped := false
+	for it in t:
+		if int(it["flipped"]) % 2 == 1:
+			any_flipped = true
+			break
+	# 自愈：表里已知数超过 belief 计数，说明 belief 被公开动作扣减后已与表脱节。
+	# 只在没有逆变器翻转时做：翻转后表里记的是「原始值」，与 belief 的 live/blank
+	# 语义本来就不一致，这时清空会丢掉「这一发原始是空、被翻成实」的关键信息。
+	if not any_flipped and (known_live > live or known_blank > blank):
+		for x in t:
+			x["value"] = UNKNOWN
+			x["src"] = ""
+			x["flipped"] = 0
+		_table_sync_known(s)
+		print("[DRV] ", _role(s).get("label"), "(s", s, ") 弹序表与 belief 计数矛盾，已清空已知弹位")
 		return
-	# 一致性守卫：表里已知数超过 belief 计数，说明 belief 已与真实弹夹错位，
-	# 这时宁可不推断，也不要把未知位标错。
-	if known_live > live or known_blank > blank:
+	if any_flipped:
+		return
+	if unknown <= 0:
 		return
 	# 只有当「未知位数恰好等于尚未标出的那一类」时才敢推断。
 	# 用 >= 的话，一旦 live/blank 被校正循环削到 0，条件会恒真，
@@ -767,6 +795,13 @@ func _on_round_changed(new_round: int) -> void:
 	_phone_used_this_shot = false
 	_inverted_this_shot = false
 	_prev_len = -1
+	_load_seq = 0
+	_load_pending_at = 0
+	_eject_pending_socket = -1
+	_eject_pending_kind = ""
+	_eject_pending_at = 0
+	_last_steal_iid = 0
+	_last_steal_at = 0
 	_agent_turn_key = ""
 	_agent_deadline = 0
 	_agent_state_last = ""
@@ -777,6 +812,12 @@ func _on_round_changed(new_round: int) -> void:
 
 
 func _on_inverter_observed() -> void:
+	# 全局逆变器计数下降也可能来自「肾上腺素偷走逆变器」：道具只是换了持有者，
+	# 并没有翻转当前这一发。偷取后 4 秒内不计为使用。
+	# （人类玩家走原版 UI 偷取时驱动看不到动作，这一层只能排除 Bot 自己的偷取。）
+	if _last_steal_iid == ITEM_INVERTER and _now() - _last_steal_at < 4000:
+		print("[DRV] 逆变器计数下降来自肾上腺素偷取，跳过翻转")
+		return
 	_inverted_this_shot = true
 	for s in _belief.keys():
 		var b: Dictionary = _belief[s]
@@ -839,6 +880,9 @@ func _track() -> void:
 
 	# 新装填：仅从公开的配比包重置各座位 Belief
 	if _prev_len < 0 or n > _prev_len:
+		# 装填瞬间弹夹可能先被清空（n=0）再填满，别把 0 发当成一轮装填。
+		if n <= 0:
+			return
 		var send = game_state.get("MAIN_active_sequence_dict_send")
 		var live := 0
 		var blank := 0
@@ -850,16 +894,29 @@ func _track() -> void:
 						live += 1
 					else:
 						blank += 1
+		# 公开配比包可能还没到齐（live+blank != 弹夹长度）。这时不能初始化 belief：
+		# 半成品配比会让 live/blank 从错误起点开始，而 n 之后不会再增大，错误会固化。
+		# 不推进 _prev_len，下一帧配比到齐后再初始化。
+		if live + blank != n:
+			if _load_pending_at == 0:
+				_load_pending_at = _now()
+			# 兜底：等 3 秒还没到齐（版本差异/字段缺失），就按现有计数初始化，
+			# 宁可配比略有偏差，也不能让整局 belief 停在上一轮。
+			if _now() - _load_pending_at < 3000:
+				return
+			print("[DRV] 公开配比包 3 秒未到齐，按现有计数初始化：", live, " 实 / ", blank, " 空（弹夹 ", n, "）")
+		_load_pending_at = 0
 		_init_beliefs(live, blank)
+		# 兜底初始化时 live+blank 可能仍不等于 n，把表补到弹夹长度，避免偏移错位。
+		for s in _active_seats:
+			_table_align(int(s), n)
 		_round_loaded = {"live": live, "blank": blank}
-		# 公开配比包可能还没到齐。半成品（长度对不上弹夹）不记事件，
-		# 否则同一轮装填会连记两条，前一条还是错的配比。
-		if live + blank == n:
-			_log_event(
-				"第 %d 场装填：%d 实 %d 空" % [
-					int(game_state.get("MAIN_active_round_index")) + 1, live, blank,
-				]
-			)
+		_load_seq += 1
+		_log_event(
+			"第 %d 场 · 第 %d 轮装填：%d 实 %d 空" % [
+				int(game_state.get("MAIN_active_round_index")) + 1, _load_seq, live, blank,
+			]
+		)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
 		_pending_info.clear()
@@ -876,7 +933,14 @@ func _track() -> void:
 		var actor_socket := int(game_state.get("MAIN_active_current_turn_socket"))
 		if actor_socket < 0:
 			actor_socket = _shot_socket
-		var from_driver := actor_socket == _shot_socket and _now() - _shot_at < 2000
+		# 用「待确认的驱动动作」而不是时间窗判断这发是不是驱动自己打的：
+		# 慢动画/掉帧时 2 秒窗口会漏判，而动作本身只应该消费一次。
+		var from_driver := _eject_pending_socket == actor_socket and _eject_pending_kind != "" and _now() - _eject_pending_at < 8000
+		var pending_kind := _eject_pending_kind
+		if from_driver:
+			_eject_pending_socket = -1
+			_eject_pending_kind = ""
+			_eject_pending_at = 0
 		if shell == "live" or shell == "blank":
 			var shell_cn := "实弹" if shell == "live" else "空包"
 			var actor := "有人"
@@ -893,7 +957,7 @@ func _track() -> void:
 			if sig != _last_eject_sig or _now() - _last_eject_at >= 1200:
 				_last_eject_sig = sig
 				_last_eject_at = _now()
-				if from_driver and _shot_kind == "beer":
+				if from_driver and pending_kind == "beer":
 					_log_event(
 						"%s 喝啤酒，退掉一发%s%s" % [
 							actor, shell_cn, ("（" + src_note + "）") if src_note != "" else "",
@@ -905,7 +969,7 @@ func _track() -> void:
 					_log_event("%s 打出 %s" % [actor, shell_cn])
 			if actor_socket == _agent_seat:
 				_agent_last_result = {
-					"action": "beer" if _shot_kind == "beer" else "shoot",
+					"action": "beer" if pending_kind == "beer" else "shoot",
 					"shell": shell,
 					"shell_cn": shell_cn,
 					"source": src_of_eject,
@@ -931,13 +995,14 @@ func _track() -> void:
 					b["blank"] = int(b["blank"]) - 1
 				else:
 					break
-			# 弹序表：移除已打出的那几发，用实际值校准，再按剩余配比推断
-			_table_shift(s, delta_n)
-			_table_align(s, n)
-			# 人类玩家走原版 UI 发包，驱动只能在数量变化后去读 MAIN_shell_to_eject，
-			# 可能读到上一发的残留值。拿错弹种去校准会把所有人的已知弹位一起清空，
+			# 先用实际值校准「即将打出的那一发」（此时它还在表首），再把它移出表。
+			# 顺序反了会拿 shift 之后的下一发去和这一发比较，必然不符，把整张表误清空。
+			# 人类玩家走原版 UI 发包，可能读到上一发的残留值，
 			# 所以只相信驱动自己发起的那一发。
 			_table_calibrate(s, actual if from_driver else UNKNOWN)
+			# 弹序表：移除已打出的那几发，再按剩余配比推断
+			_table_shift(s, delta_n)
+			_table_align(s, n)
 			_table_infer(s)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
@@ -1146,8 +1211,13 @@ func _use_item(s: int, item_id: int, what: String) -> bool:
 	})
 	print("[DRV] ", _role(s).get("label"), "(s", s, ") 使用 ", what, " (格", gi, ")")
 	if item_id == ITEM_BEER:
+		var beer_now := _now()
 		_shot_kind = "beer"
 		_shot_socket = s
+		_shot_at = beer_now
+		_eject_pending_socket = s
+		_eject_pending_kind = "beer"
+		_eject_pending_at = beer_now
 	if item_id != ITEM_JAMMER and item_id != ITEM_ADRENALINE:
 		_note("%s 使用%s" % [_role(s).get("label"), what])
 	return true
@@ -1321,7 +1391,7 @@ func _agent_consume_action(t: int, p, now: int) -> bool:
 	if String(d.get("status", "pending")) != "pending":
 		return false
 	var seq := int(d.get("seq", -1))
-	if seq > 0 and seq != _agent_seq:
+	if seq != _agent_seq:
 		d["status"] = "stale"
 		d["result"] = {"ok": false, "error": "观察已过期（当前 seq=%d），请重新读取观察" % _agent_seq}
 		_agent_write_json(_agent_action_path, JSON.stringify(d))
@@ -1375,6 +1445,9 @@ func _agent_apply_action(action: String, t: int, p, d: Dictionary, now: int) -> 
 			_shot_socket = t
 			_shot_target = target
 			_shot_at = now
+			_eject_pending_socket = t
+			_eject_pending_kind = "shot"
+			_eject_pending_at = now
 			var b := _belief_of(t)
 			print(
 				"[DRV] ", _role(t).get("label"), "(s", t, ") 开枪 -> ",
@@ -2006,6 +2079,9 @@ func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: i
 	_shot_socket = t
 	_shot_target = target
 	_shot_at = now
+	_eject_pending_socket = t
+	_eject_pending_kind = "shot"
+	_eject_pending_at = now
 	var b := _belief_of(t)
 	var who := "自己" if target == t else "%s(s%d)" % [_role(target).get("label"), target]
 	print(
@@ -2230,6 +2306,9 @@ func _drive_secondary() -> void:
 		})
 		print("[DRV] ", _role(s).get("label"), "(s", s, ") 偷取并发动 -> ", _role(target_s).get("label"), " 的 ", _item_name(target_iid))
 		_note("%s 肾上腺素偷走 %s 的%s" % [_role(s).get("label"), _role(target_s).get("label"), _item_name(target_iid)])
+		# 偷到逆变器时，全局计数会下降，但这一发并没有被翻转；记下来供 _on_inverter_observed 排除。
+		_last_steal_iid = target_iid
+		_last_steal_at = now
 
 		# 衔接偷来道具产生的私密信息或二次交互
 		_pending_secondary.clear()
@@ -2500,19 +2579,25 @@ func _log_event(text: String) -> void:
 func _setup_spectate() -> void:
 	if not _spectate_on:
 		return
-	_spectate_path = OS.get_executable_path().get_base_dir().path_join(SPECTATE_LOG_NAME)
+	_spectate_path = _data_dir().path_join(SPECTATE_LOG_NAME)
 	var f := FileAccess.open(_spectate_path, FileAccess.WRITE)
 	if f == null:
 		print("[DRV] 旁观日志无法写入，已跳过：", _spectate_path)
 		_spectate_path = ""
 		return
+	# 表头写实际场数：cfg 顶层没有 number_of_rounds（它藏在 match_customization 里），
+	# 直接读 cfg 会永远写成 0，和「进入第 1 场（共 N 场）」自相矛盾。
+	var rounds := _hud_total_rounds()
+	var mc = cfg.get("match_customization", null)
+	if mc is Dictionary and int(mc.get("number_of_rounds", 0)) > 0:
+		rounds = clampi(int(mc.get("number_of_rounds", rounds)), 1, 3)
 	f.store_line(JSON.stringify({
 		"t": _now(),
 		"kind": "open",
 		"human_seat": int(cfg.get("human_seat", 0)),
 		"human_controller": String(cfg.get("human_controller", "human")),
 		"bots": cfg.get("bots", []),
-		"rounds": int(cfg.get("number_of_rounds", 0)),
+		"rounds": rounds,
 	}))
 	f.close()
 	print("[DRV] 旁观记录已开启：", _spectate_path)

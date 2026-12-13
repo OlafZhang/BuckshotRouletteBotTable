@@ -13,10 +13,8 @@ import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-DEFAULT_LOG = (
-    r"D:\SteamLibrary\steamapps\common\Buckshot Roulette"
-    r"\Buckshot Roulette_windows\BotTableSpectate.jsonl"
-)
+BASE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_LOG = os.path.join(BASE, "BotTableSpectate.jsonl")
 
 LOG = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_LOG
 
@@ -62,6 +60,8 @@ def emit(line: str) -> None:
 def main() -> None:
     print(f"[watch] 监视 {LOG}", flush=True)
     seen = 0
+    header = None
+    first_run = True
     waiting_notice = False
     while True:
         try:
@@ -79,8 +79,18 @@ def main() -> None:
             continue
 
         waiting_notice = False
-        if len(lines) < seen:  # 新开一局，文件被截断重写
-            print("\n[watch] —— 检测到新的一局，从头跟读 ——", flush=True)
+        if not lines:  # 文件刚被截断、表头还没落盘
+            time.sleep(1.5)
+            continue
+
+        # 表头（kind=open）每次都带新的时间戳。它一变就说明是新开一局；
+        # 只比较行数会在“新局比旧局长”时错位（旧局 3 行、新局已写 5 行）。
+        first = lines[0]
+        if header is None or first != header:
+            if not first_run:
+                print("\n[watch] —— 检测到新的一局，从头跟读 ——", flush=True)
+            header = first
+            first_run = False
             seen = 0
         for line in lines[seen:]:
             emit(line)
