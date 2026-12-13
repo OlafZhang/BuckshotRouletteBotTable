@@ -1,0 +1,1636 @@
+extends Node
+## 恶魔轮盘 Bot 桌子 —— 决策与协议驱动层
+##
+## 设计原则：
+##   1. 严格走游戏官方 request -> MP_PacketVerification -> 权威广播链路
+##   2. 每个 Bot 维护独立的合法 Belief（公开弹药配比 + 每次揭示退弹 + 自身放大镜/电话私密信息 + 桌面逆变器观测）
+##   3. 支持 2/3/4 人真实牌桌（开局前移除多余座位，触发原版对应人数的血量/弹药/道具规则）
+##   4. 完整覆盖全部 9 种多人联机道具：手锯、放大镜、干扰器、香烟、啤酒、电话、肾上腺素、逆变器、遥控器
+
+const RUNTIME_NAME := "BotTableRuntime.json"
+
+const ITEM_HANDSAW := 1
+const ITEM_MAGNIFIER := 2
+const ITEM_JAMMER := 3
+const ITEM_CIGARETTES := 4
+const ITEM_BEER := 5
+const ITEM_PHONE := 6
+const ITEM_ADRENALINE := 8
+const ITEM_INVERTER := 9
+const ITEM_REMOTE := 10
+
+const LIVE := 1
+const BLANK := 0
+const UNKNOWN := -1
+
+## 四鬼性格权重
+const PERSONAS := {
+	"Blinky": {"aggr": 1.75, "risk": 0.35, "info": 0.65, "hoard": 0.05, "patience": 0.10, "noise": 0.05, "pick": "weakest"},
+	"Pinky":  {"aggr": 1.00, "risk": 0.65, "info": 1.15, "hoard": 0.85, "patience": 0.75, "noise": 0.05, "pick": "threat"},
+	"Inky":   {"aggr": 1.05, "risk": 0.85, "info": 1.80, "hoard": 0.25, "patience": 0.35, "noise": 0.05, "pick": "strongest"},
+	"Clyde":  {"aggr": 0.80, "risk": 1.45, "info": 0.85, "hoard": 0.30, "patience": 0.20, "noise": 0.55, "pick": "random"},
+	"Human":  {"aggr": 1.20, "risk": 0.80, "info": 1.20, "hoard": 0.20, "patience": 0.40, "noise": 0.08, "pick": "threat"},
+}
+
+var main: Node = null
+var inter: Node = null
+var game_state: Node = null
+var handler: Node = null
+var packets: Node = null
+var cfg := {}
+
+var _roles := {}                 # socket -> {"role": "human"|"bot", "persona": String, "label": String}
+var _name_by_uid := {}           # user_id -> 显示名称（供 3D 头顶名与结算统计对齐）
+var _active_seats := []          # 实际在桌座位列表
+var _seat_gate := {}             # socket -> 下次抓/放道具时间戳
+var _action_gate := 0            # 全局回合动作节流时间戳
+var _log_t := 0.0
+var _last_sig := ""
+
+# --- 独立 Belief 与局内状态 ---------------------------------------------
+var _belief := {}                # socket -> {"live": int, "blank": int, "known": Dictionary}
+var _prev_len := -1
+var _prev_round_idx := -99
+var _prev_inverter_total := 0
+var _phone_used_this_shot := false
+var _inverted_this_shot := false
+var _pending_info := {}          # {"seat", "kind": "magnifier"|"phone", "before", "steal", "deadline"}
+var _pending_secondary := {}     # {"seat", "item_id", "target", "grid", "target_item_id", "ready_at", "deadline"}
+var _focus_by_seat := {}         # socket -> 主目标 socket
+var _focus_tick := {}            # socket -> 锁定时间
+var _hurt_by := {}               # victim_socket -> {attacker_socket: count}
+var _prev_hp := {}               # socket -> 上一帧血量
+
+# --- 观战 HUD 数据导出（仅 human_autopilot=true 时启用，由启动器原生高清悬浮窗渲染）---
+const HUD_STATE_NAME := "BotTableHud.json"
+var _hud_active := false
+var _hud_user_hidden := false
+var _hud_refresh_t := 0.0
+var _hud_state_path := ""
+var _hud_tmp_path := ""
+var _hud_last_json := ""
+var _hud_log: PackedStringArray = PackedStringArray()
+
+
+func _ready() -> void:
+	randomize()
+	_load_cfg()
+	main = get_parent()
+	if not is_instance_valid(main) or String(main.name) != "mp_main":
+		main = get_tree().root.get_node_or_null("mp_main")
+	if not is_instance_valid(main):
+		print("[DRV] 找不到 mp_main")
+		return
+	inter = main.get_node_or_null("standalone managers/interactions/interaction intermediary")
+	if not is_instance_valid(inter):
+		print("[DRV] 找不到 interaction intermediary")
+		return
+	game_state = inter.get("game_state")
+	handler = inter.get("instance_handler")
+	packets = inter.get("packets")
+	if not is_instance_valid(game_state) or not is_instance_valid(handler) or not is_instance_valid(packets):
+		print("[DRV] 核心管理器未就绪")
+		return
+
+	_build_roles()
+	_apply_table_seats_and_names()
+	call_deferred("_sync_nametags")
+	_init_beliefs(0, 0)
+	print("[DRV] 开桌就绪，在桌角色：", _roles)
+	_hud_active = bool(cfg.get("human_autopilot", false))
+	if _hud_active:
+		var base_dir := OS.get_executable_path().get_base_dir()
+		_hud_state_path = base_dir.path_join(HUD_STATE_NAME)
+		_hud_tmp_path = base_dir.path_join(HUD_STATE_NAME + ".tmp")
+		_write_hud_state(true)
+		print("[DRV] 观战原生高清 HUD 数据通道已开启（按 H 可隐藏/显示）")
+	set_process(true)
+
+
+func _load_cfg() -> void:
+	var p := OS.get_executable_path().get_base_dir().path_join(RUNTIME_NAME)
+	if FileAccess.file_exists(p):
+		var d = JSON.parse_string(FileAccess.get_file_as_string(p))
+		if d is Dictionary:
+			cfg = d
+			return
+	print("[DRV] 未读到 ", RUNTIME_NAME, "，使用默认 4 人配置")
+
+
+func _build_roles() -> void:
+	_roles.clear()
+	_active_seats.clear()
+
+	var human_seat := int(cfg.get("human_seat", 0))
+	var autopilot := bool(cfg.get("human_autopilot", false))
+	var bots_cfg = cfg.get("bots", [])
+	var bot_map := {}
+
+	if bots_cfg is Array:
+		for b in bots_cfg:
+			if b is Dictionary and b.has("seat"):
+				var s := int(b["seat"])
+				if s >= 0 and s < 4:
+					var pname := String(b.get("persona", "Blinky"))
+					if not PERSONAS.has(pname):
+						pname = "Blinky"
+					bot_map[s] = pname
+
+	# 兜底：若配置缺失 bots，默认 3 个 bot
+	if bot_map.is_empty():
+		bot_map = {1: "Blinky", 2: "Pinky", 3: "Inky"}
+
+	var seat_set := {}
+	seat_set[human_seat] = true
+	var raw_active = cfg.get("active_seats", [])
+	if raw_active is Array and not raw_active.is_empty():
+		for item in raw_active:
+			var s := int(item)
+			if s >= 0 and s < 4:
+				seat_set[s] = true
+	for s in bot_map.keys():
+		seat_set[int(s)] = true
+
+	# 统计重复性格以便加编号区分
+	var persona_counts := {}
+	for s in range(4):
+		if not seat_set.has(s):
+			continue
+		if s == human_seat and not autopilot:
+			continue
+		var pname := String(bot_map.get(s, "Blinky"))
+		persona_counts[pname] = int(persona_counts.get(pname, 0)) + 1
+
+	var persona_seen := {}
+	for s in range(4):
+		if not seat_set.has(s):
+			continue
+		_active_seats.append(s)
+		if s == human_seat and not autopilot:
+			var human_name := ""
+			var gs := get_node_or_null("/root/GlobalSteam")
+			if is_instance_valid(gs):
+				human_name = String(gs.get("STEAM_NAME"))
+			if human_name.strip_edges() == "":
+				human_name = "YOU"
+			_roles[s] = {"role": "human", "persona": "Human", "label": human_name}
+		else:
+			var pname := String(bot_map.get(s, "Blinky"))
+			var label := pname
+			if int(persona_counts.get(pname, 0)) > 1:
+				var idx := int(persona_seen.get(pname, 0)) + 1
+				persona_seen[pname] = idx
+				label = "%s #%d" % [pname, idx]
+			_roles[s] = {"role": "bot", "persona": pname, "label": label}
+
+
+## 在原版 StartMainGame 的 2 秒倒计时结束前移除未上桌的座位，并同步在桌名字
+func _apply_table_seats_and_names() -> void:
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return
+
+	var already_started := int(game_state.get("MAIN_active_round_index")) >= 0
+	var keep_ids := {}
+	var name_by_id := {}
+	_name_by_uid.clear()
+
+	for p in arr.duplicate():
+		if not is_instance_valid(p):
+			continue
+		var s := int(p.socket_number)
+		var uid := int(p.user_id)
+		if _active_seats.has(s) or already_started:
+			if not _active_seats.has(s):
+				_active_seats.append(s)
+				_roles[s] = {"role": "bot", "persona": "Clyde", "label": "Clyde"}
+			var label := String(_role(s).get("label", p.user_name))
+			p.user_name = label
+			keep_ids[uid] = true
+			name_by_id[uid] = label
+			_name_by_uid[uid] = label
+		else:
+			arr.erase(p)
+			var root_node = p.get("instance_root")
+			if is_instance_valid(root_node):
+				root_node.call_deferred("queue_free")
+			print("[DRV] 移除空余座位 socket=", s, " (原 ", p.user_name, ")")
+
+	# 同步 GlobalSteam.LOBBY_MEMBERS 与 previous_member_steamid_array
+	var gs := get_node_or_null("/root/GlobalSteam")
+	var new_members := []
+	if is_instance_valid(gs):
+		var old_members = gs.get("LOBBY_MEMBERS")
+		if old_members is Array:
+			for m in old_members:
+				if m is Dictionary and keep_ids.has(int(m.get("steam_id", -1))):
+					var uid := int(m["steam_id"])
+					new_members.append({
+						"steam_id": uid,
+						"steam_name": String(name_by_id.get(uid, m.get("steam_name", ""))),
+					})
+		gs.set("LOBBY_MEMBERS", new_members)
+	handler.set("previous_member_steamid_array", new_members.duplicate())
+
+	var lobby_ui = inter.get("ingame_lobby_ui")
+	if is_instance_valid(lobby_ui) and lobby_ui.has_method("UpdateUserList"):
+		lobby_ui.call_deferred("UpdateUserList")
+	_sync_nametags()
+
+
+## 同步刷新 3D 人物头顶名牌（Label3D，最长 19 字符）与鼠标检视名，替换原版 MIKE/RAM/CROM/BIT
+func _sync_nametags() -> void:
+	if not is_instance_valid(handler):
+		return
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return
+	for p in arr:
+		if not is_instance_valid(p):
+			continue
+		var s := int(p.socket_number)
+		var label := String(_role(s).get("label", p.user_name))
+		p.user_name = label
+		var sm = p.get("state_manager")
+		if is_instance_valid(sm):
+			var tag = sm.get("nametag")
+			if is_instance_valid(tag):
+				tag.text = label.left(19)
+		var insp = p.get("inspection")
+		if is_instance_valid(insp) and insp.has_method("SetName"):
+			insp.SetName()
+
+
+## 原版 mp_debugging 结算界面会直接显示数字 user_id（1234/111/222/333/-1），实时映射为真实名称
+func _sync_outro_names() -> void:
+	if not is_instance_valid(game_state) or _name_by_uid.is_empty():
+		return
+	var rm = game_state.get("round_manager")
+	if not is_instance_valid(rm):
+		return
+	var outro = rm.get("outro")
+	if not is_instance_valid(outro):
+		return
+	for prop in [
+		"label_most_damage",
+		"label_most_deaths",
+		"label_the_chimney",
+		"label_least_careful",
+		"label_most_resourceful",
+		"label_the_wealthiest",
+	]:
+		var lbl = outro.get(prop)
+		if not is_instance_valid(lbl) or lbl.get_child_count() <= 2:
+			continue
+		var val_lbl = lbl.get_child(2)
+		if not is_instance_valid(val_lbl):
+			continue
+		var cur := String(val_lbl.get("text"))
+		if cur == "-1":
+			val_lbl.set("text", "N/A")
+		elif cur.is_valid_int():
+			var uid := int(cur)
+			if _name_by_uid.has(uid):
+				val_lbl.set("text", String(_name_by_uid[uid]))
+
+
+func _now() -> int:
+	return Time.get_ticks_msec()
+
+
+func _role(s: int) -> Dictionary:
+	return _roles.get(s, {"role": "bot", "persona": "Blinky", "label": "Bot"})
+
+
+func _persona(s: int) -> Dictionary:
+	var pname := String(_role(s).get("persona", "Blinky"))
+	return PERSONAS.get(pname, PERSONAS["Blinky"])
+
+
+func _seat_by_socket(s: int):
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return null
+	for q in arr:
+		if is_instance_valid(q) and int(q.socket_number) == s:
+			return q
+	return null
+
+
+func _count(p, item_id: int) -> int:
+	if not is_instance_valid(p):
+		return 0
+	var s := int(p.socket_number)
+	var main_inv = game_state.get("MAIN_inventory_by_socket")
+	if main_inv is Array and s >= 0 and s < main_inv.size():
+		var slots = main_inv[s]
+		if slots is Array:
+			var cnt := 0
+			for d in slots:
+				if d is Dictionary and not d.is_empty() and int(d.get("item_id", -1)) == item_id:
+					if is_instance_valid(d.get("item_instance")):
+						cnt += 1
+			return cnt
+	var arr = p.get("user_inventory_count_by_item_id")
+	if arr is Array and item_id >= 0 and item_id < arr.size():
+		return int(arr[item_id])
+	return 0
+
+
+func _inventory_used_count(p) -> int:
+	var inv = p.get("user_inventory")
+	if not (inv is Array):
+		return 0
+	var used := 0
+	for d in inv:
+		if d is Dictionary and not d.is_empty():
+			used += 1
+	return used
+
+
+func _first_empty_grid(p) -> int:
+	var inv = p.get("user_inventory")
+	if not (inv is Array):
+		return -1
+	for i in range(inv.size()):
+		var d = inv[i]
+		if d is Dictionary and d.is_empty():
+			return i
+	return -1
+
+
+func _grid_of(p, item_id: int) -> int:
+	if not is_instance_valid(p):
+		return -1
+	var s := int(p.socket_number)
+	var main_inv = game_state.get("MAIN_inventory_by_socket")
+	if main_inv is Array and s >= 0 and s < main_inv.size():
+		var slots = main_inv[s]
+		if slots is Array:
+			for i in range(slots.size()):
+				var d = slots[i]
+				if d is Dictionary and not d.is_empty() and int(d.get("item_id", -1)) == item_id:
+					if is_instance_valid(d.get("item_instance")):
+						return i
+			return -1
+	var inv = p.get("user_inventory")
+	if inv is Array:
+		for i in range(inv.size()):
+			var d = inv[i]
+			if d is Dictionary and not d.is_empty() and int(d.get("item_id", -1)) == item_id:
+				return i
+	return -1
+
+
+func _max_hp_of(p) -> int:
+	var start_hp := int(p.get("health_on_round_start"))
+	if start_hp > 0 and start_hp <= 20:
+		return start_hp
+	var d = game_state.get("MAIN_active_round_dict")
+	if d is Dictionary:
+		var v := int(d.get("starting_health", 3))
+		if v > 0:
+			return v
+	return 3
+
+
+func _alive_sockets() -> Array:
+	var out := []
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return out
+	for q in arr:
+		if is_instance_valid(q) and int(q.health_current) > 0:
+			out.append(int(q.socket_number))
+	out.sort()
+	return out
+
+
+func _next_alive_socket(from_socket: int, order: String) -> int:
+	var alive := _alive_sockets()
+	if alive.is_empty():
+		return -1
+	if not alive.has(from_socket):
+		alive.append(from_socket)
+		alive.sort()
+	var idx := alive.find(from_socket)
+	if idx < 0:
+		return int(alive[0])
+	var next_idx := (idx + 1) % alive.size() if order == "CW" else (idx - 1 + alive.size()) % alive.size()
+	return int(alive[next_idx])
+
+
+# ---------------------------------------------------------------- Belief
+func _init_beliefs(live: int, blank: int) -> void:
+	_belief.clear()
+	for s in _active_seats:
+		var known := {}
+		if live == 0 and blank > 0:
+			for i in range(blank):
+				known[i] = BLANK
+		elif blank == 0 and live > 0:
+			for i in range(live):
+				known[i] = LIVE
+		_belief[s] = {"live": live, "blank": blank, "known": known}
+
+
+func _belief_of(s: int) -> Dictionary:
+	if not _belief.has(s):
+		_belief[s] = {"live": 0, "blank": 0, "known": {}}
+	return _belief[s]
+
+
+func _known_at(s: int, offset: int) -> int:
+	var b := _belief_of(s)
+	var k: Dictionary = b["known"]
+	if k.has(offset):
+		return int(k[offset])
+	var live := int(b["live"])
+	var blank := int(b["blank"])
+	if live + blank <= offset:
+		return UNKNOWN
+	if live <= 0 and blank > 0:
+		return BLANK
+	if blank <= 0 and live > 0:
+		return LIVE
+	return UNKNOWN
+
+
+func _p_live_for(s: int) -> float:
+	var k0 := _known_at(s, 0)
+	if k0 == LIVE:
+		return 1.0
+	if k0 == BLANK:
+		return 0.0
+	var b := _belief_of(s)
+	var live := int(b["live"])
+	var blank := int(b["blank"])
+	var total := live + blank
+	if total <= 0:
+		return 0.5
+	var known_live_later := 0
+	var known_blank_later := 0
+	var k: Dictionary = b["known"]
+	for pos in k.keys():
+		if int(pos) > 0:
+			if int(k[pos]) == LIVE:
+				known_live_later += 1
+			else:
+				known_blank_later += 1
+	var rem_live := maxi(0, live - known_live_later)
+	var rem_blank := maxi(0, blank - known_blank_later)
+	var rem_total := rem_live + rem_blank
+	if rem_total <= 0:
+		return clampf(float(live) / float(total), 0.0, 1.0)
+	return clampf(float(rem_live) / float(rem_total), 0.0, 1.0)
+
+
+func _on_round_changed(new_round: int) -> void:
+	_prev_round_idx = new_round
+	_sync_nametags()
+	_hurt_by.clear()
+	_focus_by_seat.clear()
+	_focus_tick.clear()
+	_prev_hp.clear()
+	_pending_info.clear()
+	_pending_secondary.clear()
+	_phone_used_this_shot = false
+	_inverted_this_shot = false
+	_prev_len = -1
+	print("[DRV] 进入第 ", new_round + 1, " 回合，重置局内状态")
+
+
+func _on_inverter_observed() -> void:
+	_inverted_this_shot = true
+	for s in _belief.keys():
+		var b: Dictionary = _belief[s]
+		var k: Dictionary = b["known"]
+		var k0 := _known_at(int(s), 0)
+		if k0 == LIVE:
+			k[0] = BLANK
+			b["live"] = maxi(0, int(b["live"]) - 1)
+			b["blank"] = int(b["blank"]) + 1
+		elif k0 == BLANK:
+			k[0] = LIVE
+			b["blank"] = maxi(0, int(b["blank"]) - 1)
+			b["live"] = int(b["live"]) + 1
+
+
+func _track() -> void:
+	var round_idx := int(game_state.get("MAIN_active_round_index"))
+	if round_idx != _prev_round_idx and round_idx >= 0:
+		_on_round_changed(round_idx)
+
+	# 观测全局逆变器消耗（含被肾上腺素偷走的逆变器）
+	var global_counts = game_state.get("global_item_count_on_table_by_id")
+	if global_counts is Array and ITEM_INVERTER < global_counts.size():
+		var cur_inv := int(global_counts[ITEM_INVERTER])
+		var grabbing := bool(game_state.get("MAIN_item_grabbing_in_progress"))
+		var loading := bool(game_state.get("MAIN_shotgun_loading_in_progress"))
+		var winning := bool(game_state.get("MAIN_running_win_routine"))
+		if cur_inv < _prev_inverter_total and _prev_len > 0 and not grabbing and not loading and not winning:
+			_on_inverter_observed()
+		_prev_inverter_total = cur_inv
+
+	var dict = game_state.get("MAIN_active_sequence_dict")
+	if not (dict is Dictionary):
+		return
+	var seq = dict.get("sequence_in_shotgun")
+	if not (seq is Array):
+		return
+	var n: int = seq.size()
+
+	# 新装填：仅从公开的配比包重置各座位 Belief
+	if _prev_len < 0 or n > _prev_len:
+		var send = game_state.get("MAIN_active_sequence_dict_send")
+		var live := 0
+		var blank := 0
+		if send is Dictionary:
+			var arr = send.get("sequence", [])
+			if arr is Array:
+				for b in arr:
+					if String(b) == "live":
+						live += 1
+					else:
+						blank += 1
+		_init_beliefs(live, blank)
+		_phone_used_this_shot = false
+		_inverted_this_shot = false
+		_pending_info.clear()
+		_prev_len = n
+		return
+
+	# 打掉或啤酒退掉了一发：使用同时覆盖开枪与啤酒的公开字段 MAIN_shell_to_eject
+	if n < _prev_len:
+		var shell := String(game_state.get("MAIN_shell_to_eject"))
+		if shell != "live" and shell != "blank":
+			shell = String(game_state.get("MAIN_shooter_shell"))
+		var delta_n := _prev_len - n
+		for s in _belief.keys():
+			var b: Dictionary = _belief[s]
+			if shell == "live" and int(b["live"]) > 0:
+				b["live"] = int(b["live"]) - 1
+			elif shell == "blank" and int(b["blank"]) > 0:
+				b["blank"] = int(b["blank"]) - 1
+			# 校正总数不超实际余量
+			while int(b["live"]) + int(b["blank"]) > n:
+				if int(b["live"]) >= int(b["blank"]) and int(b["live"]) > 0:
+					b["live"] = int(b["live"]) - 1
+				elif int(b["blank"]) > 0:
+					b["blank"] = int(b["blank"]) - 1
+				else:
+					break
+			var old_k: Dictionary = b["known"]
+			var new_k := {}
+			for pos in old_k.keys():
+				var shifted := int(pos) - delta_n
+				if shifted >= 0 and shifted < n:
+					new_k[shifted] = old_k[pos]
+			if int(b["live"]) == 0 and n > 0:
+				for i in range(n):
+					new_k[i] = BLANK
+			elif int(b["blank"]) == 0 and n > 0:
+				for i in range(n):
+					new_k[i] = LIVE
+			b["known"] = new_k
+		_phone_used_this_shot = false
+		_inverted_this_shot = false
+		_pending_info.clear()
+		_prev_len = n
+
+	# 处理合法的私密侦察结果（放大镜 / 一次性电话）
+	if not _pending_info.is_empty():
+		var now := _now()
+		if now > int(_pending_info.get("deadline", 0)):
+			_pending_info.clear()
+		else:
+			var s := int(_pending_info.get("seat", -1))
+			var kind := String(_pending_info.get("kind", ""))
+			var from_steal := bool(_pending_info.get("steal", false))
+			var seat = _seat_by_socket(s)
+			var consumed := from_steal
+			if not consumed and is_instance_valid(seat):
+				var iid := ITEM_MAGNIFIER if kind == "magnifier" else ITEM_PHONE
+				if _count(seat, iid) < int(_pending_info.get("before", 0)):
+					consumed = true
+			if consumed:
+				var b := _belief_of(s)
+				if kind == "magnifier" and n > 0:
+					var val := LIVE if String(seq[0]) == "live" else BLANK
+					b["known"][0] = val
+					print("[DRV] ", _role(s).get("label"), "(s", s, ") 放大镜确认当前弹=", "实弹" if val == LIVE else "空包")
+					_note("%s 放大镜确认：当前是%s" % [_role(s).get("label"), "实弹" if val == LIVE else "空包"])
+				elif kind == "phone":
+					var v_idx := int(game_state.get("MAIN_phone_verbal_index"))
+					var v_shell := String(game_state.get("MAIN_phone_verbal_shell"))
+					var offset := v_idx - 1
+					if offset >= 0 and offset < n and (v_shell == "live" or v_shell == "blank"):
+						var val := LIVE if v_shell == "live" else BLANK
+						b["known"][offset] = val
+						print("[DRV] ", _role(s).get("label"), "(s", s, ") 电话得知第 ", v_idx, " 发=", "实弹" if val == LIVE else "空包")
+						_note("%s 电话得知：第 %d 发是%s" % [_role(s).get("label"), v_idx, "实弹" if val == LIVE else "空包"])
+				_pending_info.clear()
+
+
+func _track_hp() -> void:
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return
+	var shooter := int(game_state.get("MAIN_active_current_turn_socket"))
+	for p in arr:
+		if not is_instance_valid(p):
+			continue
+		var s := int(p.socket_number)
+		var hp := int(p.health_current)
+		if hp > 20:
+			continue  # 跳过初始 100 占位值
+		var prev := int(_prev_hp.get(s, hp))
+		if hp < prev:
+			if shooter != s and _active_seats.has(shooter):
+				if not _hurt_by.has(s):
+					_hurt_by[s] = {}
+				var m: Dictionary = _hurt_by[s]
+				m[shooter] = int(m.get(shooter, 0)) + (prev - hp)
+		_prev_hp[s] = hp
+
+
+# ---------------------------------------------------------------- 主循环
+func _process(delta: float) -> void:
+	if not is_instance_valid(game_state) or not is_instance_valid(handler) or not is_instance_valid(packets):
+		set_process(false)
+		return
+	_track()
+	_track_hp()
+	_sync_outro_names()
+	_drive_grabbing()
+	_drive_secondary()
+	_drive_shotgun()
+	if _hud_active:
+		_hud_refresh_t += delta
+		if _hud_refresh_t >= 0.2:
+			_hud_refresh_t = 0.0
+			_write_hud_state(false)
+	_log_t += delta
+	if _log_t > 2.0:
+		_log_t = 0.0
+		_heartbeat()
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not _hud_active:
+		return
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_H:
+		_hud_user_hidden = not _hud_user_hidden
+		_write_hud_state(true)
+		get_viewport().set_input_as_handled()
+
+
+func _drive_grabbing() -> void:
+	var now := _now()
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return
+	var need_finish_check := false
+	for p in arr:
+		if not is_instance_valid(p):
+			continue
+		var s := int(p.socket_number)
+		if not bool(p.get("is_grabbing_items")):
+			continue
+		if String(_role(s).get("role")) == "human":
+			continue
+		if now < int(_seat_gate.get(s, 0)):
+			continue
+		if bool(p.get("is_holding_item_to_place")):
+			var gi := _first_empty_grid(p)
+			if gi >= 0:
+				packets.PipeData({
+					"packet category": "MP_PacketVerification",
+					"packet alias": "place item request",
+					"sent_from": "client",
+					"packet_id": 19,
+					"sent_from_socket": s,
+					"local_grid_index": gi,
+				})
+			else:
+				p.set("is_holding_item_to_place", false)
+				p.set("is_grabbing_items", false)
+				need_finish_check = true
+			_seat_gate[s] = now + randi_range(650, 1100)
+		else:
+			if _first_empty_grid(p) < 0 or game_state.GetItemToGrab(p, false) == null:
+				need_finish_check = true
+				_seat_gate[s] = now + 800
+				continue
+			packets.PipeData({
+				"packet category": "MP_PacketVerification",
+				"packet alias": "grab item request",
+				"sent_from": "client",
+				"packet_id": 17,
+				"sent_from_socket": s,
+			})
+			_seat_gate[s] = now + randi_range(650, 1150)
+	if need_finish_check and bool(game_state.get("MAIN_item_grabbing_in_progress")):
+		game_state.CheckIfItemGrabbingFinishedForAllUsers()
+
+
+func _use_item(s: int, item_id: int, what: String) -> bool:
+	var p = _seat_by_socket(s)
+	if not is_instance_valid(p):
+		return false
+	var gi := _grid_of(p, item_id)
+	if gi < 0:
+		return false
+	packets.PipeData({
+		"packet category": "MP_PacketVerification",
+		"packet alias": "interact with item request",
+		"sent_from": "client",
+		"packet_id": 22,
+		"item_socket_number": s,
+		"local_grid_index": gi,
+		"item_id": item_id,
+		"stealing_item": false,
+		"sent_from_socket": s,
+	})
+	print("[DRV] ", _role(s).get("label"), "(s", s, ") 使用 ", what, " (格", gi, ")")
+	if item_id != ITEM_JAMMER and item_id != ITEM_ADRENALINE:
+		_note("%s 使用%s" % [_role(s).get("label"), what])
+	return true
+
+
+# ---------------------------------------------------------------- 决策
+func _drive_shotgun() -> void:
+	if bool(game_state.get("MAIN_shotgun_loading_in_progress")):
+		return
+	if bool(game_state.get("MAIN_running_win_routine")):
+		return
+	if bool(game_state.get("MAIN_item_grabbing_in_progress")):
+		return
+	if not _pending_secondary.is_empty():
+		return
+
+	var t := int(game_state.get("MAIN_active_current_turn_socket"))
+	if t < 0 or t >= 4:
+		return
+	if String(_role(t).get("role")) == "human":
+		return
+	var now := _now()
+	if now < _action_gate:
+		return
+	var p = _seat_by_socket(t)
+	if not is_instance_valid(p):
+		return
+	if int(p.health_current) <= 0 or not bool(p.get("has_turn")):
+		return
+	if bool(p.get("is_grabbing_items")):
+		return
+	# 注意：原版 is_shooting 一经开枪永不复位，is_on_secondary_interaction 拾枪时为 true，
+	# 因此绝不能用这两个标志拦截，只拦截真正维护复位的两步道具标志。
+	if bool(p.get("is_viewing_jammer")) or bool(p.get("is_stealing_item")):
+		return
+
+	var seq_dict = game_state.get("MAIN_active_sequence_dict")
+	if not (seq_dict is Dictionary):
+		return
+	var seq = seq_dict.get("sequence_in_shotgun")
+	if not (seq is Array) or seq.is_empty():
+		return
+	var shells_left: int = seq.size()
+
+	var persona := _persona(t)
+	var hp := int(p.health_current)
+	var max_hp := _max_hp_of(p)
+	var plive := _p_live_for(t)
+	var known0 := _known_at(t, 0)
+	var holding := bool(p.get("is_holding_shotgun"))
+	var focus := _update_focus(t, now)
+
+	if holding:
+		_strike(t, p, persona, plive, known0, focus)
+		return
+
+	# 1. 自保回血（香烟）
+	if _try_survive(t, p, persona, hp, max_hp):
+		_action_gate = now + randi_range(2200, 3600)
+		return
+
+	# 2. 信息侦察（放大镜 / 一次性电话）
+	if _try_scout(t, p, persona, plive, known0, shells_left):
+		_action_gate = now + randi_range(2200, 3600)
+		return
+
+	# 3. 逆变器（化确定空包为必中实弹）
+	if _try_inverter(t, p, persona, plive, known0, shells_left, focus):
+		_action_gate = now + randi_range(2000, 3200)
+		return
+
+	# 4. 啤酒（未知高风险时安全退弹压缩未知空间）
+	if _try_beer(t, p, persona, plive, known0, shells_left):
+		_action_gate = now + randi_range(2400, 3800)
+		return
+
+	# 5. 干扰器 / 遥控器 / 肾上腺素（控制与资源掠夺）
+	if _try_disrupt(t, p, persona, plive, known0, hp, max_hp, shells_left, focus):
+		_action_gate = now + randi_range(2200, 3600)
+		return
+
+	# 6. 手锯（确定或大概率实弹时加伤）
+	if _try_handsaw(t, p, persona, plive, known0, focus):
+		_action_gate = now + randi_range(2200, 3500)
+		return
+
+	# 7. 拾枪与开枪
+	_strike(t, p, persona, plive, known0, focus)
+
+
+func _try_survive(t: int, p, persona: Dictionary, hp: int, max_hp: int) -> bool:
+	if _count(p, ITEM_CIGARETTES) <= 0 or hp >= max_hp:
+		return false
+	var urgent := (hp <= 1) or (hp * 2 <= max_hp)
+	var bag_full := _inventory_used_count(p) >= 6
+	if urgent or bag_full or randf() > float(persona["hoard"]) * 0.75:
+		return _use_item(t, ITEM_CIGARETTES, "香烟")
+	return false
+
+
+func _try_scout(t: int, p, persona: Dictionary, plive: float, known0: int, shells_left: int) -> bool:
+	if known0 != UNKNOWN or plive <= 0.01 or plive >= 0.99:
+		return false
+	var info_w := float(persona["info"])
+	var hoard_w := float(persona["hoard"])
+
+	if _count(p, ITEM_MAGNIFIER) > 0:
+		var chance := clampf(0.45 + info_w * 0.30 - hoard_w * 0.15, 0.35, 0.96)
+		if randf() < chance:
+			var before := _count(p, ITEM_MAGNIFIER)
+			if _use_item(t, ITEM_MAGNIFIER, "放大镜"):
+				_pending_info = {
+					"seat": t,
+					"kind": "magnifier",
+					"before": before,
+					"steal": false,
+					"deadline": _now() + 8000,
+				}
+				return true
+
+	# 原版电话仅在剩余子弹 > 2 时才返回有效信息
+	if _count(p, ITEM_PHONE) > 0 and shells_left > 2 and not _phone_used_this_shot:
+		var chance := clampf(0.35 + info_w * 0.25 - hoard_w * 0.15, 0.25, 0.90)
+		if randf() < chance:
+			var before := _count(p, ITEM_PHONE)
+			if _use_item(t, ITEM_PHONE, "一次性电话"):
+				_phone_used_this_shot = true
+				_pending_info = {
+					"seat": t,
+					"kind": "phone",
+					"before": before,
+					"steal": false,
+					"deadline": _now() + 8000,
+				}
+				return true
+	return false
+
+
+func _try_inverter(t: int, p, persona: Dictionary, plive: float, known0: int, shells_left: int, focus: int) -> bool:
+	if _count(p, ITEM_INVERTER) <= 0 or _inverted_this_shot:
+		return false
+	var sure_blank := (known0 == BLANK) or (plive <= 0.001)
+	if not sure_blank:
+		return false
+	var has_saw := _count(p, ITEM_HANDSAW) > 0 or bool(game_state.get("MAIN_barrel_sawed_off"))
+	var fp = _seat_by_socket(focus) if focus >= 0 else null
+	var target_low := is_instance_valid(fp) and int(fp.health_current) <= (2 if has_saw else 1)
+	# 最后一发空包 / 可配合斩杀 / 进攻型性格主动化空为实
+	if shells_left == 1 or target_low or (has_saw and randf() < 0.75) or randf() < clampf(float(persona["aggr"]) * 0.30, 0.15, 0.65):
+		return _use_item(t, ITEM_INVERTER, "逆变器（空包转实弹）")
+	return false
+
+
+func _try_beer(t: int, p, persona: Dictionary, plive: float, known0: int, shells_left: int) -> bool:
+	if _count(p, ITEM_BEER) <= 0:
+		return false
+	# 确定当前是实弹或空包时，直接打人/打自己比喝啤酒更赚
+	if known0 != UNKNOWN or plive <= 0.01 or plive >= 0.99:
+		return false
+	# 剩 1 发且不确定时不必喝（不喝也是 50/50 决策，保留给下一轮更灵活）
+	if shells_left <= 1:
+		return false
+	# 处于最难猜的区间且手里没放大镜时，喝啤酒排雷并获公开信息
+	if _count(p, ITEM_MAGNIFIER) == 0 and plive >= 0.32 and plive <= 0.72:
+		var chance := clampf(0.45 + float(persona["info"]) * 0.15 - float(persona["hoard"]) * 0.20, 0.25, 0.80)
+		if randf() < chance:
+			return _use_item(t, ITEM_BEER, "啤酒（退弹控风险）")
+	return false
+
+
+func _try_disrupt(t: int, p, persona: Dictionary, plive: float, known0: int, hp: int, max_hp: int, shells_left: int, focus: int) -> bool:
+	var hoard_w := float(persona["hoard"])
+	var patience_w := float(persona["patience"])
+
+	# 5a. 干扰器：严格检查 is_jammed 与合法目标
+	if _count(p, ITEM_JAMMER) > 0 and game_state.CheckIfJammerHasEligibleTargets(p):
+		var jam_target := _pick_jam_target(t, focus)
+		if jam_target >= 0:
+			var bag_pressure := _inventory_used_count(p) >= 6
+			var use_prob := 0.90 if (bag_pressure or plive >= 0.5 or known0 == LIVE) else clampf(0.75 - patience_w * 0.35, 0.30, 0.85)
+			if randf() < use_prob:
+				if _use_item(t, ITEM_JAMMER, "干扰器 -> 目标%d" % jam_target):
+					_queue_secondary(t, ITEM_JAMMER, jam_target, 0, 0, randi_range(1400, 2000))
+					return true
+
+	# 5b. 遥控器：仅 3 人及以上存活时评估是否反转回合顺序
+	var alive := _alive_sockets()
+	if _count(p, ITEM_REMOTE) > 0 and alive.size() >= 3:
+		var order := String(game_state.get("MAIN_active_turn_order"))
+		var rev_order := "CCW" if order == "CW" else "CW"
+		var nxt_cur := _next_alive_socket(t, order)
+		var nxt_rev := _next_alive_socket(t, rev_order)
+		if nxt_cur != nxt_rev and nxt_cur >= 0 and nxt_rev >= 0:
+			var p_cur = _seat_by_socket(nxt_cur)
+			var p_rev = _seat_by_socket(nxt_rev)
+			var cur_danger := 0.0 if (is_instance_valid(p_cur) and bool(p_cur.get("is_jammed"))) else _threat_of(t, nxt_cur)
+			var rev_danger := 0.0 if (is_instance_valid(p_rev) and bool(p_rev.get("is_jammed"))) else _threat_of(t, nxt_rev)
+			if rev_danger + 0.15 < cur_danger and randf() < clampf(0.70 - hoard_w * 0.25, 0.35, 0.85):
+				return _use_item(t, ITEM_REMOTE, "遥控器（反转顺序）")
+
+	# 5c. 肾上腺素：独立门卫，走原版合法校验与二次偷窃协议
+	if _count(p, ITEM_ADRENALINE) > 0:
+		var invalid = game_state.GetPropertyInvalidItems(p)
+		if invalid is Array and ITEM_ADRENALINE < invalid.size() and not bool(invalid[ITEM_ADRENALINE]):
+			var steal := _pick_steal_target(t, p, focus, invalid, plive, known0, hp, max_hp, shells_left)
+			if not steal.is_empty():
+				var min_score := 0.65 + patience_w * 0.20
+				if float(steal["score"]) >= min_score or _inventory_used_count(p) >= 6:
+					var target_s := int(steal["socket"])
+					var target_g := int(steal["grid"])
+					var target_iid := int(steal["item_id"])
+					if _use_item(t, ITEM_ADRENALINE, "肾上腺素 -> 偷 %d 号的%s" % [target_s, _item_name(target_iid)]):
+						_queue_secondary(t, ITEM_ADRENALINE, target_s, target_g, target_iid, randi_range(1300, 1800))
+						return true
+
+	return false
+
+
+func _try_handsaw(t: int, p, persona: Dictionary, plive: float, known0: int, focus: int) -> bool:
+	if _count(p, ITEM_HANDSAW) <= 0 or bool(game_state.get("MAIN_barrel_sawed_off")):
+		return false
+	var fp = _seat_by_socket(focus) if focus >= 0 else null
+	var target_hp := int(fp.health_current) if is_instance_valid(fp) else 2
+	var sure_live := (known0 == LIVE) or (plive >= 0.999)
+	if sure_live:
+		# 对手仅剩 1 血且爱囤货时可省一把手锯，其余情况直接锯枪
+		if target_hp <= 1 and float(persona["hoard"]) > 0.6 and _inventory_used_count(p) < 6:
+			return false
+		return _use_item(t, ITEM_HANDSAW, "手锯（确信实弹）")
+	# 高攻击性格在大概率实弹时敢搏一手
+	if float(persona["aggr"]) >= 1.5 and plive >= 0.72 and target_hp >= 2 and randf() < 0.65:
+		return _use_item(t, ITEM_HANDSAW, "手锯（强押实弹）")
+	return false
+
+
+func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: int) -> void:
+	var now := _now()
+	var shoot_self := false
+	if known0 == BLANK or plive <= 0.001:
+		shoot_self = true
+	elif known0 == LIVE or plive >= 0.999:
+		shoot_self = false
+	else:
+		var thresh := clampf(0.32 + float(persona["risk"]) * 0.14 - float(persona["aggr"]) * 0.06, 0.12, 0.62)
+		shoot_self = plive < thresh
+		if randf() < float(persona["noise"]) and absf(plive - 0.5) < 0.28:
+			shoot_self = not shoot_self
+
+	if not bool(p.get("is_holding_shotgun")):
+		packets.PipeData({
+			"packet category": "MP_PacketVerification",
+			"packet alias": "pickup shotgun request",
+			"sent_from": "client",
+			"packet_id": 10,
+			"sent_from_socket": t,
+		})
+		print("[DRV] ", _role(t).get("label"), "(s", t, ") 拾枪")
+		_note("%s 拾枪瞄准" % _role(t).get("label"))
+		# 第一人称拾枪动画约 1.55s，留足间隔避免动画未完提前开枪
+		_action_gate = now + randi_range(1750, 2350)
+		return
+
+	var target := t
+	if not shoot_self:
+		var fp = _seat_by_socket(focus) if focus >= 0 else null
+		if is_instance_valid(fp) and int(fp.health_current) > 0 and focus != t:
+			target = focus
+		else:
+			target = _pick_target(t, persona)
+
+	packets.PipeData({
+		"packet category": "MP_PacketVerification",
+		"packet alias": "shoot user request",
+		"sent_from": "client",
+		"packet_id": 12,
+		"sent_from_socket": t,
+		"socket_to_shoot": target,
+	})
+	var b := _belief_of(t)
+	var who := "自己" if target == t else "%s(s%d)" % [_role(target).get("label"), target]
+	print(
+		"[DRV] ", _role(t).get("label"), "(s", t, ") 开枪 -> ", who,
+		"  [视角 ", b["live"], "实/", b["blank"], "空 P=", snappedf(plive, 0.01), "]"
+	)
+	_note("%s 开枪 → %s  (P实=%s)" % [
+		_role(t).get("label"),
+		"自己" if target == t else _role(target).get("label"),
+		snappedf(plive, 0.01),
+	])
+	_action_gate = now + randi_range(2200, 3800)
+
+
+# ---------------------------------------------------------------- 目标与威胁
+func _update_focus(t: int, now: int) -> int:
+	var cur := int(_focus_by_seat.get(t, -1))
+	if cur >= 0 and cur != t:
+		var cp = _seat_by_socket(cur)
+		if is_instance_valid(cp) and int(cp.health_current) > 0 and now - int(_focus_tick.get(t, 0)) < 12000:
+			return cur
+	var picked := _choose_focus(t)
+	_focus_by_seat[t] = picked
+	_focus_tick[t] = now
+	if picked >= 0:
+		print("[DRV] ", _role(t).get("label"), "(s", t, ") 锁定目标 -> ", _role(picked).get("label"), "(s", picked, ") 威胁=", snappedf(_threat_of(t, picked), 0.01))
+		_note("%s 锁定目标 → %s" % [_role(t).get("label"), _role(picked).get("label")])
+	return picked
+
+
+func _choose_focus(t: int) -> int:
+	var persona := _persona(t)
+	var best := -1
+	var best_score := -1.0e9
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return -1
+	for q in arr:
+		if not is_instance_valid(q) or int(q.socket_number) == t or int(q.health_current) <= 0:
+			continue
+		var s := int(q.socket_number)
+		var score := 0.0
+		match String(persona["pick"]):
+			"weakest":
+				score = -float(q.health_current) * 2.0 + float(_inventory_used_count(q)) * 0.1
+			"strongest":
+				score = float(q.health_current) * 2.0 + float(_inventory_used_count(q)) * 0.35
+			"threat":
+				score = _threat_of(t, s)
+			_:
+				score = randf()
+		if score > best_score:
+			best_score = score
+			best = s
+	return best
+
+
+func _threat_of(observer: int, s: int) -> float:
+	var p = _seat_by_socket(s)
+	if not is_instance_valid(p) or int(p.health_current) <= 0:
+		return -1.0
+	var hp_ratio := float(p.health_current) / float(maxi(1, _max_hp_of(p)))
+	var items := float(_inventory_used_count(p))
+	var next_bonus := 0.0
+	var order := String(game_state.get("MAIN_active_turn_order"))
+	var nxt := _next_alive_socket(observer, order)
+	if s == nxt:
+		next_bonus = 1.0
+	var grudge := 0.0
+	if _hurt_by.has(observer):
+		var m: Dictionary = _hurt_by[observer]
+		grudge = float(m.get(s, 0))
+	return 0.38 * hp_ratio + 0.27 * minf(items, 5.0) / 5.0 + 0.20 * next_bonus + 0.15 * minf(grudge, 4.0) / 4.0
+
+
+func _pick_jam_target(t: int, focus: int) -> int:
+	# 优先干扰主目标；若不可干扰，挑威胁最高的未干扰存活对手
+	if focus >= 0 and focus != t:
+		var fp = _seat_by_socket(focus)
+		if is_instance_valid(fp) and int(fp.health_current) > 0 and not bool(fp.get("is_jammed")):
+			return focus
+	var best := -1
+	var best_score := -1.0e9
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return -1
+	for q in arr:
+		if not is_instance_valid(q) or int(q.socket_number) == t:
+			continue
+		if int(q.health_current) <= 0 or bool(q.get("is_jammed")):
+			continue
+		var s := int(q.socket_number)
+		var sc := _threat_of(t, s)
+		if sc > best_score:
+			best_score = sc
+			best = s
+	return best
+
+
+# ---------------------------------------------------------------- 两步道具（干扰器 / 肾上腺素）
+func _queue_secondary(s: int, item_id: int, target_socket: int, grid: int, target_item_id: int, delay_ms: int) -> void:
+	var now := _now()
+	_pending_secondary = {
+		"seat": s,
+		"item_id": item_id,
+		"target": target_socket,
+		"grid": grid,
+		"target_item_id": target_item_id,
+		"ready_at": now + delay_ms,
+		"deadline": now + 11000,
+	}
+
+
+func _drive_secondary() -> void:
+	var now := _now()
+
+	# 兜底自愈：若当前回合 Bot 处于两步道具等待状态但 _pending_secondary 为空，自动补排防止永久卡死
+	if _pending_secondary.is_empty():
+		var cur_t := int(game_state.get("MAIN_active_current_turn_socket"))
+		if _active_seats.has(cur_t) and String(_role(cur_t).get("role")) != "human":
+			var cp = _seat_by_socket(cur_t)
+			if is_instance_valid(cp) and bool(cp.get("has_turn")):
+				if bool(cp.get("is_viewing_jammer")):
+					var jt := _pick_jam_target(cur_t, int(_focus_by_seat.get(cur_t, -1)))
+					if jt >= 0:
+						_queue_secondary(cur_t, ITEM_JAMMER, jt, 0, 0, 900)
+					else:
+						cp.set("is_viewing_jammer", false)
+						cp.set("is_on_secondary_interaction", false)
+				elif bool(cp.get("is_stealing_item")):
+					var fallback := _pick_any_valid_steal(cur_t, cp)
+					if not fallback.is_empty():
+						_queue_secondary(cur_t, ITEM_ADRENALINE, int(fallback["socket"]), int(fallback["grid"]), int(fallback["item_id"]), 900)
+					else:
+						cp.set("is_stealing_item", false)
+						cp.set("is_on_secondary_interaction", false)
+		return
+
+	if now > int(_pending_secondary.get("deadline", 0)):
+		print("[DRV] 二次交互超时，清理状态防卡死：", _pending_secondary)
+		var timed_s := int(_pending_secondary.get("seat", -1))
+		var timed_p = _seat_by_socket(timed_s)
+		if is_instance_valid(timed_p):
+			timed_p.set("is_viewing_jammer", false)
+			timed_p.set("is_stealing_item", false)
+			timed_p.set("is_on_secondary_interaction", false)
+		_pending_secondary.clear()
+		return
+	if now < int(_pending_secondary.get("ready_at", 0)):
+		return
+
+	var s := int(_pending_secondary.get("seat", -1))
+	var p = _seat_by_socket(s)
+	if not is_instance_valid(p):
+		_pending_secondary.clear()
+		return
+
+	var item_id := int(_pending_secondary.get("item_id", 0))
+	if item_id == ITEM_JAMMER:
+		if not bool(p.get("is_viewing_jammer")):
+			return
+		var target_s := int(_pending_secondary.get("target", -1))
+		var tp = _seat_by_socket(target_s)
+		if not is_instance_valid(tp) or int(tp.health_current) <= 0 or bool(tp.get("is_jammed")):
+			target_s = _pick_jam_target(s, -1)
+		if target_s < 0:
+			p.set("is_viewing_jammer", false)
+			p.set("is_on_secondary_interaction", false)
+			_pending_secondary.clear()
+			return
+		packets.PipeData({
+			"packet category": "MP_PacketVerification",
+			"packet alias": "secondary item interaction request",
+			"sent_from": "client",
+			"packet_id": 24,
+			"sent_from_socket": s,
+			"item_id": ITEM_JAMMER,
+			"has_exit_animation": true,
+			"item_selected_socket_number": target_s,
+			"item_selected_local_grid_index": 0,
+		})
+		print("[DRV] ", _role(s).get("label"), "(s", s, ") 干扰器锁定 -> ", _role(target_s).get("label"), "(s", target_s, ")")
+		_note("%s 干扰 → %s 跳过回合" % [_role(s).get("label"), _role(target_s).get("label")])
+		_pending_secondary.clear()
+		_action_gate = now + randi_range(2200, 3600)
+		return
+
+	if item_id == ITEM_ADRENALINE:
+		if not bool(p.get("is_stealing_item")):
+			return
+		var target_s := int(_pending_secondary.get("target", -1))
+		var target_g := int(_pending_secondary.get("grid", -1))
+		var target_iid := int(_pending_secondary.get("target_item_id", 0))
+
+		# 直接核对原版权威背包 MAIN_inventory_by_socket，确保道具实例存在
+		var valid_slot := _is_valid_main_slot(target_s, target_g, target_iid)
+		if not valid_slot:
+			var invalid = game_state.GetPropertyInvalidItems(p)
+			var retry := _pick_steal_target(s, p, int(_focus_by_seat.get(s, -1)), invalid, _p_live_for(s), _known_at(s, 0), int(p.health_current), _max_hp_of(p), _prev_len)
+			if retry.is_empty():
+				retry = _pick_any_valid_steal(s, p)
+			if retry.is_empty():
+				p.set("is_stealing_item", false)
+				p.set("is_on_secondary_interaction", false)
+				_pending_secondary.clear()
+				return
+			target_s = int(retry["socket"])
+			target_g = int(retry["grid"])
+			target_iid = int(retry["item_id"])
+
+		# 原版肾上腺素偷窃协议：发 packet_id=22 + stealing_item=true
+		packets.PipeData({
+			"packet category": "MP_PacketVerification",
+			"packet alias": "interact with item request",
+			"sent_from": "client",
+			"packet_id": 22,
+			"item_socket_number": target_s,
+			"local_grid_index": target_g,
+			"item_id": target_iid,
+			"stealing_item": true,
+			"sent_from_socket": s,
+		})
+		print("[DRV] ", _role(s).get("label"), "(s", s, ") 偷取并发动 -> ", _role(target_s).get("label"), " 的 ", _item_name(target_iid))
+		_note("%s 肾上腺素偷走 %s 的%s" % [_role(s).get("label"), _role(target_s).get("label"), _item_name(target_iid)])
+
+		# 衔接偷来道具产生的私密信息或二次交互
+		_pending_secondary.clear()
+		if target_iid == ITEM_MAGNIFIER:
+			_pending_info = {
+				"seat": s,
+				"kind": "magnifier",
+				"before": 0,
+				"steal": true,
+				"deadline": now + 6000,
+			}
+		elif target_iid == ITEM_PHONE:
+			_phone_used_this_shot = true
+			_pending_info = {
+				"seat": s,
+				"kind": "phone",
+				"before": 0,
+				"steal": true,
+				"deadline": now + 6000,
+			}
+		elif target_iid == ITEM_JAMMER:
+			var jam_target := _pick_jam_target(s, int(_focus_by_seat.get(s, -1)))
+			if jam_target >= 0:
+				_queue_secondary(s, ITEM_JAMMER, jam_target, 0, 0, randi_range(1600, 2200))
+		_action_gate = now + randi_range(2400, 3800)
+
+
+func _is_valid_main_slot(socket_num: int, grid_idx: int, item_id: int) -> bool:
+	if socket_num < 0 or grid_idx < 0 or item_id <= 0:
+		return false
+	var main_inv = game_state.get("MAIN_inventory_by_socket")
+	if not (main_inv is Array) or socket_num >= main_inv.size():
+		return false
+	var slots = main_inv[socket_num]
+	if not (slots is Array) or grid_idx >= slots.size():
+		return false
+	var d = slots[grid_idx]
+	if not (d is Dictionary) or d.is_empty():
+		return false
+	return int(d.get("item_id", -1)) == item_id and is_instance_valid(d.get("item_instance"))
+
+
+func _pick_any_valid_steal(t: int, p) -> Dictionary:
+	var invalid = game_state.GetPropertyInvalidItems(p)
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return {}
+	var main_inv = game_state.get("MAIN_inventory_by_socket")
+	if not (main_inv is Array):
+		return {}
+	for q in arr:
+		if not is_instance_valid(q) or int(q.socket_number) == t or int(q.health_current) <= 0:
+			continue
+		var s := int(q.socket_number)
+		if s < 0 or s >= main_inv.size() or not (main_inv[s] is Array):
+			continue
+		var slots: Array = main_inv[s]
+		for i in range(slots.size()):
+			var d = slots[i]
+			if not (d is Dictionary) or d.is_empty() or not is_instance_valid(d.get("item_instance")):
+				continue
+			var iid := int(d.get("item_id", -1))
+			if iid <= 0 or iid == ITEM_ADRENALINE:
+				continue
+			if invalid is Array and iid < invalid.size() and bool(invalid[iid]):
+				continue
+			return {"socket": s, "grid": i, "item_id": iid, "score": 0.1}
+	return {}
+
+
+func _pick_steal_target(t: int, p, prefer: int, invalid, plive: float, known0: int, hp: int, max_hp: int, shells_left: int) -> Dictionary:
+	var best := {}
+	var best_score := -1.0
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return best
+	var main_inv = game_state.get("MAIN_inventory_by_socket")
+	if not (main_inv is Array):
+		return best
+	var alive_count := _alive_sockets().size()
+	for q in arr:
+		if not is_instance_valid(q) or int(q.socket_number) == t or int(q.health_current) <= 0:
+			continue
+		var s := int(q.socket_number)
+		if s < 0 or s >= main_inv.size() or not (main_inv[s] is Array):
+			continue
+		var slots: Array = main_inv[s]
+		for i in range(slots.size()):
+			var d = slots[i]
+			if not (d is Dictionary) or d.is_empty() or not is_instance_valid(d.get("item_instance")):
+				continue
+			var iid := int(d.get("item_id", -1))
+			if iid <= 0 or iid == ITEM_ADRENALINE:
+				continue
+			if invalid is Array and iid < invalid.size() and bool(invalid[iid]):
+				continue
+			var score := _steal_item_score(iid, p, plive, known0, hp, max_hp, shells_left, alive_count)
+			if score <= 0.0:
+				continue
+			if s == prefer:
+				score += 0.25
+			if score > best_score:
+				best_score = score
+				best = {"socket": s, "grid": i, "item_id": iid, "score": score}
+	return best
+
+
+func _steal_item_score(item_id: int, p, plive: float, known0: int, hp: int, max_hp: int, shells_left: int, alive_count: int) -> float:
+	match item_id:
+		ITEM_CIGARETTES:
+			if hp >= max_hp:
+				return 0.0
+			return 1.25 if hp <= 1 else (0.95 if hp * 2 <= max_hp else 0.55)
+		ITEM_HANDSAW:
+			if bool(game_state.get("MAIN_barrel_sawed_off")):
+				return 0.0
+			if known0 == LIVE or plive >= 0.999:
+				return 1.30
+			return 0.70 if plive >= 0.65 else 0.10
+		ITEM_MAGNIFIER:
+			if known0 != UNKNOWN or plive <= 0.01 or plive >= 0.99:
+				return 0.0
+			return 1.05
+		ITEM_JAMMER:
+			if not game_state.CheckIfJammerHasEligibleTargets(p):
+				return 0.0
+			return 0.90
+		ITEM_INVERTER:
+			if (known0 == BLANK or plive <= 0.001) and not _inverted_this_shot:
+				return 1.00
+			return 0.15
+		ITEM_BEER:
+			if known0 == UNKNOWN and shells_left > 1 and plive >= 0.35 and plive <= 0.70:
+				return 0.75
+			return 0.25
+		ITEM_PHONE:
+			if shells_left <= 2 or _phone_used_this_shot:
+				return 0.0
+			return 0.65
+		ITEM_REMOTE:
+			return 0.35 if alive_count >= 3 else 0.0
+		_:
+			return 0.0
+
+
+func _item_name(item_id: int) -> String:
+	match item_id:
+		ITEM_HANDSAW:
+			return "手锯"
+		ITEM_MAGNIFIER:
+			return "放大镜"
+		ITEM_JAMMER:
+			return "干扰器"
+		ITEM_CIGARETTES:
+			return "香烟"
+		ITEM_BEER:
+			return "啤酒"
+		ITEM_PHONE:
+			return "一次性电话"
+		ITEM_ADRENALINE:
+			return "肾上腺素"
+		ITEM_INVERTER:
+			return "逆变器"
+		ITEM_REMOTE:
+			return "遥控器"
+		_:
+			return "道具%d" % item_id
+
+
+func _pick_target(t: int, persona: Dictionary) -> int:
+	var living := []
+	var arr = handler.get("instance_property_array")
+	if not (arr is Array):
+		return t
+	for q in arr:
+		if not is_instance_valid(q) or int(q.socket_number) == t:
+			continue
+		if int(q.health_current) <= 0:
+			continue
+		living.append(q)
+	if living.is_empty():
+		return t
+	if randf() < float(persona["noise"]):
+		return int(living[randi() % living.size()].socket_number)
+	var best = living[0]
+	var best_score := -1.0e9
+	for q in living:
+		var hp := float(q.health_current)
+		var items := float(_inventory_used_count(q))
+		var score := 0.0
+		match String(persona["pick"]):
+			"weakest":
+				score = -hp * 2.0 + items * 0.15
+			"strongest":
+				score = hp * 2.0 + items * 0.40
+			"threat":
+				score = _threat_of(t, int(q.socket_number))
+			_:
+				score = randf()
+		if score > best_score:
+			best_score = score
+			best = q
+	return int(best.socket_number)
+
+
+func _heartbeat() -> void:
+	var sig := "%s|%s|%s|%s" % [
+		game_state.get("MAIN_active_current_turn_socket"),
+		game_state.get("MAIN_item_grabbing_in_progress"),
+		game_state.get("MAIN_active_num_of_users_finished_item_grabbing"),
+		game_state.get("MAIN_shotgun_loading_in_progress"),
+	]
+	if sig == _last_sig:
+		return
+	_last_sig = sig
+	var parts := PackedStringArray()
+	var arr = handler.get("instance_property_array")
+	if arr is Array:
+		for p in arr:
+			if not is_instance_valid(p):
+				continue
+			var s := int(p.socket_number)
+			parts.append(
+				"s%d/%s hp=%s%s" % [
+					s,
+					_role(s).get("label"),
+					p.health_current,
+					"(JAM)" if bool(p.get("is_jammed")) else ("" if int(p.health_current) > 0 else "(DEAD)"),
+				]
+			)
+	var b0 := _belief_of(int(_active_seats[0])) if not _active_seats.is_empty() else {"live": 0, "blank": 0}
+	print(
+		"[DRV] turn=s", game_state.get("MAIN_active_current_turn_socket"),
+		" 公开余弹 ", b0["live"], "实/", b0["blank"], "空",
+		" | ", "  ".join(parts)
+	)
+
+
+# ---------------------------------------------------------------- 观战 HUD 状态导出
+const HUD_FEED_LINES := 3
+
+
+## 记录一条战况到观战悬浮窗（同时保留控制台输出）
+func _note(msg: String) -> void:
+	if not _hud_active:
+		return
+	_hud_log.append(msg)
+	while _hud_log.size() > 8:
+		_hud_log.remove_at(0)
+	_write_hud_state(true)
+
+
+func _hud_should_hide() -> bool:
+	if not is_instance_valid(game_state):
+		return true
+	if bool(game_state.get("MAIN_running_win_routine")):
+		return true
+	var rm = game_state.get("round_manager")
+	if is_instance_valid(rm) and not bool(rm.get("intro_finished")):
+		return true
+	if is_instance_valid(inter):
+		var lobby_ui = inter.get("ingame_lobby_ui")
+		if is_instance_valid(lobby_ui) and bool(lobby_ui.get("viewing_ui")):
+			return true
+	return false
+
+
+func _hud_total_rounds() -> int:
+	var gv := get_node_or_null("/root/GlobalVariables")
+	if is_instance_valid(gv):
+		return maxi(1, int(gv.get("debug_round_index_to_end_game_at")) + 1)
+	return 3
+
+
+func _hud_stage_text() -> String:
+	if bool(game_state.get("MAIN_shotgun_loading_in_progress")):
+		return "装填弹夹"
+	if bool(game_state.get("MAIN_item_grabbing_in_progress")):
+		return "分发道具"
+	if bool(game_state.get("MAIN_running_win_routine")):
+		return "回合结算"
+	return "对枪中"
+
+
+func _hud_starting_health() -> int:
+	var d = game_state.get("MAIN_active_round_dict")
+	if d is Dictionary:
+		var v := int(d.get("starting_health", -1))
+		if v > 0:
+			return v
+	return -1
+
+
+func _hud_sequence() -> Array:
+	if not is_instance_valid(game_state):
+		return []
+	var dict = game_state.get("MAIN_active_sequence_dict")
+	if not (dict is Dictionary):
+		return []
+	var seq = dict.get("sequence_in_shotgun")
+	if not (seq is Array):
+		return []
+	var out := []
+	for item in seq:
+		out.append(String(item))
+	return out
+
+
+func _hud_seats_payload() -> Array:
+	var out := []
+	var arr = handler.get("instance_property_array")
+	var by_socket := {}
+	if arr is Array:
+		for p in arr:
+			if is_instance_valid(p):
+				by_socket[int(p.socket_number)] = p
+	var turn_s := int(game_state.get("MAIN_active_current_turn_socket"))
+	for s in _active_seats:
+		if not by_socket.has(s):
+			continue
+		var p = by_socket[s]
+		var hp := int(p.health_current)
+		if hp > 20:
+			hp = _max_hp_of(p)
+		out.append({
+			"seat": int(s),
+			"label": String(_role(s).get("label", "Bot")),
+			"hp": hp,
+			"max_hp": _max_hp_of(p),
+			"items": _inventory_used_count(p),
+			"turn": int(s) == turn_s,
+			"jammed": bool(p.get("is_jammed")),
+			"holding": bool(p.get("is_holding_shotgun")),
+			"focus": int(_focus_by_seat.get(s, -1)),
+		})
+	return out
+
+
+func _write_hud_state(force: bool) -> void:
+	if not _hud_active or _hud_state_path == "":
+		return
+	var cur_round := int(game_state.get("MAIN_active_round_index")) + 1
+	if cur_round < 1:
+		cur_round = 1
+	var feed := []
+	var start := maxi(0, _hud_log.size() - HUD_FEED_LINES)
+	for i in range(start, _hud_log.size()):
+		feed.append(_hud_log[i])
+
+	var payload := {
+		"visible": (not _hud_user_hidden) and (not _hud_should_hide()),
+		"round": cur_round,
+		"total_rounds": _hud_total_rounds(),
+		"order": String(game_state.get("MAIN_active_turn_order")),
+		"starting_health": _hud_starting_health(),
+		"stage": _hud_stage_text(),
+		"sawed_off": bool(game_state.get("MAIN_barrel_sawed_off")),
+		"sequence": _hud_sequence(),
+		"seats": _hud_seats_payload(),
+		"feed": feed,
+	}
+	var text := JSON.stringify(payload)
+	if not force and text == _hud_last_json:
+		return
+	_hud_last_json = text
+	var f := FileAccess.open(_hud_tmp_path, FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(text)
+	f.close()
+	DirAccess.rename_absolute(_hud_tmp_path, _hud_state_path)
+
+
+func _exit_tree() -> void:
+	if _hud_active and _hud_state_path != "":
+		var f := FileAccess.open(_hud_state_path, FileAccess.WRITE)
+		if f != null:
+			f.store_string("{\"visible\":false}")
+			f.close()
