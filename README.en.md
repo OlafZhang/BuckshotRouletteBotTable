@@ -266,7 +266,6 @@ So spectator mode steps outside: the bot writes the table state into a small jso
 | `preset_editor.py` | Rule editor dialog |
 | `br_patch_tool.py` | Parse the embedded game package, inspect state, equal-length byte patching and restore |
 | `presets.json` | Your saved custom rules (travels with the folder) |
-| `BOT_DEMO.md` | Detailed usage and design notes (feature list, parameter tables, logs) |
 | `readme_img/` | Images used by the README |
 
 ## Limitations

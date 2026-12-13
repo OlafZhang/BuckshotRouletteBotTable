@@ -266,7 +266,6 @@ Blinky 的 `aggr` 高，门槛被压得很低，所以它几乎只在很有把�
 | `preset_editor.py` | 规则编辑器弹窗 |
 | `br_patch_tool.py` | 解析 exe 里的游戏包、检查状态、做等长字节替换与还原 |
 | `presets.json` | 你保存过的自定义规则（可随文件夹一起发给朋友） |
-| `BOT_DEMO.md` | 更细的使用与设计说明（功能清单、参数表、排查日志） |
 | `readme_img/` | README 用图 |
 
 ## 已知限制
