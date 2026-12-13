@@ -11,6 +11,7 @@ BotTableAgentState.json
 BotTableAgentAction.json
 BotTableAgentState.json.tmp
 BotTableAgentAction.json.tmp
+BotTableSpectate.jsonl
 
 # agent 命令行入口开桌时记录的会话
 .bot_agent_session.json

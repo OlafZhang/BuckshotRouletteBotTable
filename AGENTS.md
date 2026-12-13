@@ -228,6 +228,34 @@ python bot_agent.py act plan "use beer" "pickup" "shoot 2" "pass"
 - 动作提交后如果游戏还在播上一步的动画，会排队，等动画结束自动执行；CLI 超时返回退出码 4 时不要重试，先 `wait`
 - 退出码：`0` 成功；`2` 动作被拒（看输出原因）；`3` 过期；`4` 还在等待
 
+### 3.6 旁观一局：事件流水落盘
+
+驱动会把整局的事件流水逐行写进游戏目录的 `BotTableSpectate.jsonl`，**人类自己玩的局也记**——这条通道不依赖 agent 接管，也不依赖右上角 HUD 是否开着。
+
+```bash
+python spectate_watch.py                    # 实时跟读，把 jsonl 转成可读事件流
+python spectate_watch.py "<其他日志路径>"     # 指定别的日志
+```
+
+每行一个 JSON：
+
+```jsonc
+{"t":123,"kind":"open","human_seat":0,"human_controller":"human","bots":[{"seat":1,"persona":"Blinky"}],"rounds":3}
+{"t":456,"r":0,"text":"第 1 场装填：4 实 2 空"}
+{"t":789,"r":0,"text":"Blinky 开枪 → olafzhang  (P实=0.5)"}
+{"t":800,"r":0,"text":"olafzhang 受到 1 点伤害（4→3，被 Blinky 打中）"}
+```
+
+- `kind: "open"` 是表头，每次开桌写一次，记下人类坐哪、对手是谁、总共几场
+- 之后每条事件一行：`r` 是场次索引（从 0 起），`text` 是战况文本
+- 事件里的 `P实=` 是**当时这个 bot 的后验概率**，复盘决策靠它
+- 每条写完即关文件，游戏中途崩掉也不丢已经记下的部分
+- **每次开桌会截断重写**，一局一个文件；要留档就提前复制一份
+
+有了这份流水就能做三件事：查某个 bot 在什么概率下开的枪、查伤害到底是谁打的、按性格设定审计 bot 有没有反常行为。
+
+> 人类的开枪和退弹也会被记成 `<名字> 打出 实弹/空包`（驱动用「当前回合座位」反推开枪者，因为拦不到人类走原版 UI 发的请求包）。区分不出人类是开枪还是喝了啤酒，统一记作「打出」。
+
 ---
 
 ## 4. 收尾与故障
@@ -253,6 +281,7 @@ python bot_agent.py play --auto --watch     # 全程内置 bot，验证环境是
 BotTable
 ├── bot_launcher.pyw      图形启动器（人类用；agent 不需要）
 ├── bot_agent.py          ← 你用的入口：开桌 / 观察 / 出牌 / 收桌
+├── spectate_watch.py     旁观日志跟读：把 BotTableSpectate.jsonl 转成可读流水
 ├── mods/bot_arena.gd     进游戏后注入规则、挂载驱动
 ├── mods/bot_driver.gd    游戏内驱动：信念、性格、道具协议、节奏表、agent 通道
 ├── hud_overlay.py        实况悬浮窗的渲染与 Win32 样式

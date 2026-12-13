@@ -137,6 +137,39 @@ Safety nets:
 
 Item keys: `handsaw` `magnifier` `jammer` `cigarettes` `beer` `phone` `adrenaline` `inverter` `remote`.
 
+### Spectate a match and review it afterwards
+
+The driver writes the whole match's event stream, one line at a time, into `BotTableSpectate.jsonl` in the game folder — **including matches you play yourself**, with no agent hand-over and regardless of whether the HUD panel is open. `spectate_watch.py` turns that file into something readable in real time:
+
+```bash
+python spectate_watch.py            # follow the default log
+python spectate_watch.py "<path>"    # follow another log
+```
+
+```text
+[open] human at s0 (controller human)
+[Bots] s1=Blinky, s2=Pinky, s3=Inky
+
+  [R1] round 1 loaded: 4 live 2 blank
+  [R1] Inky fires at olafzhang  (P(live)=1)
+  [R1] olafzhang takes 1 damage (4->3, hit by Inky)
+  [R1] Blinky uses inverter (blank -> live)
+  [R1] olafzhang fires a live shell
+```
+
+Two uses:
+
+- **Audit a bot's decisions**: every shot carries the posterior probability `P(live)=` it acted on, so you can see exactly what it knew when it pulled the trigger — and compare that against the four ghosts' personalities to spot behaviour that doesn't fit its character
+- **Find out who actually dealt the damage**: who shot whom and how much HP moved, unambiguously. Your own shot is recorded too, as `olafzhang fires a live shell` (the driver infers the shooter from the current turn seat, because it cannot intercept the packets the human client sends through the vanilla UI)
+
+Caveats:
+
+- The file is **truncated and rewritten** on every new match, so it holds one match; copy it beforehand if you want to keep it
+- Each event is flushed and closed immediately, so nothing already logged is lost even if the game crashes mid-match
+- A human's shot and a human drinking beer are indistinguishable and both recorded as "fires"
+
+The full field reference for agents lives in section 3.6 of [AGENTS.md](AGENTS.md).
+
 ### Troubleshooting
 
 To watch bot decision logs, run this from the game folder:
@@ -340,6 +373,7 @@ If nobody answers, `timeout_ms` in the observation hands that step back to the b
 |---|---|
 | `bot_launcher.pyw` | Dark GUI launcher (double-click) |
 | `bot_agent.py` | Command-line agent entry: start, observe, act, restore |
+| `spectate_watch.py` | Spectate-log follower: turns `BotTableSpectate.jsonl` into readable play-by-play for reviews |
 | `mods/bot_arena.gd` | First hop inside the game: validate config, restore locale, inject rules, switch to the table scene |
 | `mods/bot_driver.gd` | The bot brain: beliefs, persona weights, all nine item protocols, decision state machine |
 | `hud_overlay.py` | High-DPI click-through overlay (shared by spectator and agent modes) |

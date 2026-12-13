@@ -81,6 +81,8 @@ var _shot_target := -1           # 最近一次开枪的目标
 var _shot_at := 0
 var _shot_kind := ""             # "shot" | "beer"
 var _eject_by := -1              # 最近一颗被打出/退掉的弹归属
+var _last_eject_sig := ""        # 上一发「打出」事件的签名，用来去掉重复记录
+var _last_eject_at := 0
 var _eject_target := -1
 var _eject_at := 0
 var _prev_winning := false
@@ -107,6 +109,8 @@ var _prev_hp := {}               # socket -> 上一帧血量
 
 # --- 观战 HUD 数据导出（仅 human_autopilot=true 时启用，由启动器原生高清悬浮窗渲染）---
 const HUD_STATE_NAME := "BotTableHud.json"
+# 旁观记录：整局事件流水逐行落盘，供外部事后复盘。人类自己玩的一局也要留痕。
+const SPECTATE_LOG_NAME := "BotTableSpectate.jsonl"
 var _hud_active := false
 var _hud_user_hidden := false
 var _hud_refresh_t := 0.0
@@ -114,6 +118,8 @@ var _hud_state_path := ""
 var _hud_tmp_path := ""
 var _hud_last_json := ""
 var _hud_log: PackedStringArray = PackedStringArray()
+var _spectate_path := ""          # 旁观日志落盘路径（空表示不记录）
+var _spectate_on := true          # 人类自己玩也记录，方便事后复盘
 
 
 func _ready() -> void:
@@ -150,6 +156,7 @@ func _ready() -> void:
 		_hud_tmp_path = base_dir.path_join(HUD_STATE_NAME + ".tmp")
 		_write_hud_state(true)
 		print("[DRV] 观战原生高清 HUD 数据通道已开启（按 H 可隐藏/显示）")
+	_setup_spectate()
 	set_process(true)
 
 
@@ -845,11 +852,14 @@ func _track() -> void:
 						blank += 1
 		_init_beliefs(live, blank)
 		_round_loaded = {"live": live, "blank": blank}
-		_log_event(
-			"第 %d 场装填：%d 实 %d 空" % [
-				int(game_state.get("MAIN_active_round_index")) + 1, live, blank,
-			]
-		)
+		# 公开配比包可能还没到齐。半成品（长度对不上弹夹）不记事件，
+		# 否则同一轮装填会连记两条，前一条还是错的配比。
+		if live + blank == n:
+			_log_event(
+				"第 %d 场装填：%d 实 %d 空" % [
+					int(game_state.get("MAIN_active_round_index")) + 1, live, blank,
+				]
+			)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
 		_pending_info.clear()
@@ -861,28 +871,39 @@ func _track() -> void:
 		var shell := String(game_state.get("MAIN_shell_to_eject"))
 		if shell != "live" and shell != "blank":
 			shell = String(game_state.get("MAIN_shooter_shell"))
+		# 开枪/退弹的人就是当前回合的人。人类玩家走原版 UI 发包，驱动拦不到请求包，
+		# 只盯 _shot_socket 的话人类打出的每一发都会被记成「有人」。
+		var actor_socket := int(game_state.get("MAIN_active_current_turn_socket"))
+		if actor_socket < 0:
+			actor_socket = _shot_socket
+		var from_driver := actor_socket == _shot_socket and _now() - _shot_at < 2000
 		if shell == "live" or shell == "blank":
 			var shell_cn := "实弹" if shell == "live" else "空包"
 			var actor := "有人"
-			if _shot_socket >= 0:
-				actor = String(_role(_shot_socket).get("label", "有人"))
+			if actor_socket >= 0:
+				actor = String(_role(actor_socket).get("label", "有人"))
 			var src_of_eject := ""
-			if _shot_socket == _agent_seat:
+			if actor_socket == _agent_seat:
 				var t0 := _table_of(_agent_seat)
 				if not t0.is_empty():
 					src_of_eject = String(t0[0]["src"])
 			var src_note := _src_label(src_of_eject)
-			if _shot_kind == "beer":
-				_log_event(
-					"%s 喝啤酒，退掉一发%s%s" % [
-						actor, shell_cn, ("（" + src_note + "）") if src_note != "" else "",
-					]
-				)
-			elif src_note != "":
-				_log_event("%s 打出 %s（%s）" % [actor, shell_cn, src_note])
-			else:
-				_log_event("%s 打出 %s" % [actor, shell_cn])
-			if _shot_socket == _agent_seat:
+			# 同一发偶尔会被重复检测到，按签名+时间去重，免得流水里出现两条一样的记录
+			var sig := "%s|%s|%d" % [actor, shell, n]
+			if sig != _last_eject_sig or _now() - _last_eject_at >= 1200:
+				_last_eject_sig = sig
+				_last_eject_at = _now()
+				if from_driver and _shot_kind == "beer":
+					_log_event(
+						"%s 喝啤酒，退掉一发%s%s" % [
+							actor, shell_cn, ("（" + src_note + "）") if src_note != "" else "",
+						]
+					)
+				elif src_note != "":
+					_log_event("%s 打出 %s（%s）" % [actor, shell_cn, src_note])
+				else:
+					_log_event("%s 打出 %s" % [actor, shell_cn])
+			if actor_socket == _agent_seat:
 				_agent_last_result = {
 					"action": "beer" if _shot_kind == "beer" else "shoot",
 					"shell": shell,
@@ -892,8 +913,9 @@ func _track() -> void:
 		var delta_n := _prev_len - n
 		var actual := LIVE if shell == "live" else (BLANK if shell == "blank" else UNKNOWN)
 		# 把「这一发是谁打给谁的」固定下来，随后 hp 变化时用它归属伤害
-		_eject_by = _shot_socket
-		_eject_target = _shot_target
+		_eject_by = actor_socket
+		# 只有驱动自己发起的那一枪才知道打的是谁；人类打的枪目标未知，留 -1 交给伤害归属兜底
+		_eject_target = _shot_target if from_driver else -1
 		_eject_at = _now()
 		for s in _belief.keys():
 			var b: Dictionary = _belief[s]
@@ -976,7 +998,7 @@ func _track_hp() -> void:
 				_log_event("你复活了，新一场开始")
 		if hp < prev:
 			var src := "挨了一枪"
-			if _eject_target == s and _eject_by >= 0 and _now() - _eject_at < 2500:
+			if _eject_by >= 0 and _now() - _eject_at < 2500 and (_eject_target == s or _eject_target < 0):
 				src = "被 %s 打中" % String(_role(_eject_by).get("label", "?"))
 			elif _shot_target == s and _shot_socket >= 0 and _now() - _shot_at < 2500:
 				src = "被 %s 打中" % String(_role(_shot_socket).get("label", "?"))
@@ -1928,10 +1950,18 @@ func _try_handsaw(t: int, p, persona: Dictionary, plive: float, known0: int, foc
 
 func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: int) -> void:
 	var now := _now()
+	# known0 是弹序表里的「原始值」，而 plive 已计入逆变器翻转次数。
+	# 逆变器把当前空包翻成实弹后，若仍按原始值判断，就会「翻成实弹还朝自己开」，
+	# 白吃一发实弹。以实际属性为准。
+	var actual0 := known0
+	if known0 != UNKNOWN:
+		var ts := _table_of(t)
+		if not ts.is_empty() and int(ts[0]["flipped"]) % 2 == 1:
+			actual0 = BLANK if known0 == LIVE else LIVE
 	var shoot_self := false
-	if known0 == BLANK or plive <= 0.001:
+	if actual0 == BLANK or plive <= 0.001:
 		shoot_self = true
-	elif known0 == LIVE or plive >= 0.999:
+	elif actual0 == LIVE or plive >= 0.999:
 		shoot_self = false
 	else:
 		var thresh := clampf(0.32 + float(persona["risk"]) * 0.14 - float(persona["aggr"]) * 0.06, 0.12, 0.62)
@@ -2452,6 +2482,8 @@ func _note(msg: String) -> void:
 
 ## 全场事件流：外部 agent 靠它知道「从上一手到这一手之间都发生了什么」。
 func _log_event(text: String) -> void:
+	# 旁观记录独立于 agent/HUD 开关：人类自己打的一局也要留下可复盘的流水
+	_spectate_write(text)
 	if not _agent_enabled and not _hud_active:
 		return
 	_agent_events.append({"t": _now(), "text": text})
@@ -2459,6 +2491,46 @@ func _log_event(text: String) -> void:
 		_agent_events.remove_at(0)
 	if _agent_turn_mark > _agent_events.size():
 		_agent_turn_mark = 0
+
+
+## 旁观记录：开桌时截断旧文件并写一行表头，之后每条事件追加一行 jsonl。
+func _setup_spectate() -> void:
+	if not _spectate_on:
+		return
+	_spectate_path = OS.get_executable_path().get_base_dir().path_join(SPECTATE_LOG_NAME)
+	var f := FileAccess.open(_spectate_path, FileAccess.WRITE)
+	if f == null:
+		print("[DRV] 旁观日志无法写入，已跳过：", _spectate_path)
+		_spectate_path = ""
+		return
+	f.store_line(JSON.stringify({
+		"t": _now(),
+		"kind": "open",
+		"human_seat": int(cfg.get("human_seat", 0)),
+		"human_controller": String(cfg.get("human_controller", "human")),
+		"bots": cfg.get("bots", []),
+		"rounds": int(cfg.get("number_of_rounds", 0)),
+	}))
+	f.close()
+	print("[DRV] 旁观记录已开启：", _spectate_path)
+
+
+## 追加一行事件。每次写完就关，游戏中途崩掉也不会丢已经记下的部分。
+func _spectate_write(text: String) -> void:
+	if _spectate_path == "":
+		return
+	var f := FileAccess.open(_spectate_path, FileAccess.READ_WRITE)
+	if f == null:
+		f = FileAccess.open(_spectate_path, FileAccess.WRITE)
+		if f == null:
+			return
+	else:
+		f.seek_end()
+	var rnd := -1
+	if is_instance_valid(game_state):
+		rnd = int(game_state.get("MAIN_active_round_index"))
+	f.store_line(JSON.stringify({"t": _now(), "r": rnd, "text": text}))
+	f.close()
 
 
 func _hud_should_hide() -> bool:

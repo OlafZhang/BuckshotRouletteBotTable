@@ -141,6 +141,39 @@ python bot_agent.py stop                 # 收工：关游戏、还原 exe 与 o
 
 道具名用可读的短名：`handsaw` `magnifier` `jammer` `cigarettes` `beer` `phone` `adrenaline` `inverter` `remote`。
 
+### 旁观一局，事后复盘
+
+驱动会把整局的事件流水逐行写进游戏目录的 `BotTableSpectate.jsonl`——**你自己玩的局也记**，不需要 agent 接管，也不依赖右上角的 HUD 面板。`spectate_watch.py` 把它实时转成看得懂的流水：
+
+```bash
+python spectate_watch.py            # 跟读默认日志
+python spectate_watch.py "<路径>"    # 换一份日志
+```
+
+```text
+[开局] 人类坐 s0（控制方式 human）
+[对手] s1=Blinky、s2=Pinky、s3=Inky
+
+  [R1] 第 1 场装填：4 实 2 空
+  [R1] Inky 开枪 → olafzhang  (P实=1)
+  [R1] olafzhang 受到 1 点伤害（4→3，被 Inky 打中）
+  [R1] Blinky 使用逆变器（空包转实弹）
+  [R1] olafzhang 打出 实弹
+```
+
+两个用处：
+
+- **审计 Bot 的决策**：每条开枪都带着当时的后验概率 `P实=`，能看出它是在什么信息下扣的扳机；再对着四只鬼的性格设定，就能判断它有没有做出「不像它」的事
+- **查伤害到底是谁打的**：谁打谁、掉了多少血，一字不差。你自己开的那一枪也会记成 `olafzhang 打出 实弹`（驱动用「当前回合座位」反推开枪者，因为拦不到人类走原版 UI 发的请求包）
+
+几点注意：
+
+- 每次开桌会**截断重写**这个文件，一局一个文件；要留档就提前复制一份
+- 每条事件写完即关文件，游戏中途崩了也不会丢已记录的部分
+- 人类是开枪还是喝啤酒退弹区分不出来，统一记作「打出」
+
+给 agent 看的完整字段说明在 [AGENTS.md](AGENTS.md) 的 3.6 节。
+
 ### 出问题了
 
 需要看 Bot 的决策日志时，在游戏目录开一个命令行跑：
@@ -344,6 +377,7 @@ BotTableAgentAction.json  外部写 → 游戏读：这一手要做什么，必�
 |---|---|
 | `bot_launcher.pyw` | 深色图形启动器（双击运行） |
 | `bot_agent.py` | 命令行 agent 入口：开桌、观测、出牌、收桌 |
+| `spectate_watch.py` | 旁观日志跟读：把 `BotTableSpectate.jsonl` 转成可读战况（复盘用） |
 | `AGENTS.md` | 给 AI agent 的操作手册：自定义规则、出牌协议、故障兜底 |
 | `mods/bot_arena.gd` | 进游戏后的第一棒：校验配置、恢复语言、注入规则、切牌桌场景 |
 | `mods/bot_driver.gd` | Bot 的大脑：信念系统、性格权重、九种道具协议、决策状态机 |
