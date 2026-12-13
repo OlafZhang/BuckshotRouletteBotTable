@@ -1,0 +1,299 @@
+<div align="center">
+
+<img src="readme_img/gameplay.jpg" alt="BotTable in-game table" width="900">
+
+# BotTable · An Offline Bot Table for Buckshot Roulette
+
+**Buckshot Roulette, but there's always someone at the table.**
+Four AI opponents with distinct personalities, playing inside the real game — same rules, same gun, no shortcuts.
+
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Godot](https://img.shields.io/badge/Godot-4-478CBF?logo=godotengine&logoColor=white)
+![Offline](https://img.shields.io/badge/Offline-No%20network%20needed-4ade80)
+![License](https://img.shields.io/badge/License-GPLv3-blue)
+
+![Gemini 4 Carbon](https://img.shields.io/badge/Gemini_4-Carbon-8E75B2)
+![Gemini 4 Neon](https://img.shields.io/badge/Gemini_4-Neon-4285F4)
+![DeepSeek V4.1 Flash 1017](https://img.shields.io/badge/DeepSeek-V4.1_Flash_1017-4D6BFE)
+
+<a href="README.md">简体中文</a> · **English**
+
+</div>
+
+---
+
+## Overview
+
+The multiplayer table in **Buckshot Roulette** is a great time — if you can get two to four people together.
+**BotTable gives that table to AI.** It opens a match in your own copy of the game, seats bots in the empty chairs, and plays a full match with you (or against each other while you watch).
+
+This isn't a separate simulator, and it isn't a re-implementation of the rules. Every shot fired, every shell ejected, every item used is executed by **the game itself**. Bots act through the game's own request → verification → broadcast path — the same path your mouse clicks take.
+
+What you actually get:
+
+- **Fully offline** — no lobbies, no servers, no accounts
+- **No permanent patches** — changes are applied when you open the table and reverted when the game closes; Steam launches stay vanilla
+- **Two ways to play** — join as a player (you take the main seat) or spectate (all four ghosts play each other)
+- **All nine multiplayer items** — handsaw, magnifier, jammer, cigarettes, beer, burner phone, adrenaline, inverter, remote
+- **Adjustable rules** — five built-in presets, or tune every number yourself
+
+<div align="center">
+<img src="readme_img/demo.jpg" alt="BotTable in action" width="860">
+<sub>In action: bots fighting in the real game (spectator mode also shows the live overlay in the top-right)</sub>
+</div>
+
+---
+
+## Usage
+
+### Requirements
+
+- Windows 10 / 11
+- A legitimate copy of Buckshot Roulette (the Steam version is fine)
+- Python 3.10 or newer to run the launcher (**no `pip install` needed** — standard library only)
+
+### Three steps
+
+1. **Copy the whole `BotTable` folder anywhere** — desktop, D: drive, a USB stick; it does not go inside the game folder
+2. **Double-click `bot_launcher.pyw`**
+3. Pick mode, table size, who sits where, and the rules, then hit **Open Table & Launch**
+
+On first run the launcher finds the game through the Steam registry and common library paths; if it can't, use **Change Folder**.
+
+Close the game when you're done and **the launcher restores the vanilla install automatically**. Next time, just open the table again.
+
+> If the game lives in a protected folder like `Program Files`, the launcher will ask for UAC once to write the patch.
+> Keep the launcher window open while you play — it's the one that cleans up. If it gets closed, click **Restore Vanilla** next time.
+
+<div align="center">
+<img src="readme_img/launcher.jpg" alt="BotTable launcher" width="520">
+<sub>The launcher: mode, table size, which ghost sits where, and the rules — all in one place</sub>
+</div>
+
+### What you can tune
+
+| Option | What it does |
+|---|---|
+| **Mode** | Join as a player (seat 0) / Spectate (bots take over everything) |
+| **Table size** | Heads-up 2P / symmetric 3P / full 4P — extra seats are actually removed, and the original per-player-count HP and ammo rules apply |
+| **Who sits where** | Any ghost in any seat, including duplicates |
+| **Rules** | Five presets, or open the rule editor to change rounds, starting HP, item caps, and per-round shell loads |
+| **Skip intro** | On by default; saves ~17 seconds of intro cinematic |
+
+<div align="center">
+<img src="readme_img/editor.jpg" alt="Rule editor" width="640">
+<sub>Rule editor: rounds, starting HP, on/off and caps for all nine items, four-round shell loads</sub>
+</div>
+
+### Once the match starts
+
+- **As a player**: play normally; bots wait their turn and never take yours
+- **Spectating**: a crisp live panel floats in the top-right with the full shell order, everyone's HP and items, and the last three decisions; **press `H` in-game to toggle it**
+
+### Troubleshooting
+
+To watch bot decision logs, run this from the game folder:
+
+```bash
+"Buckshot Roulette.exe" --headless
+```
+
+If you need to force a restore (handy when the launcher was killed):
+
+```bash
+python br_patch_tool.py restore "Buckshot Roulette.exe"
+```
+
+---
+
+## The core idea: putting Pac-Man's four ghosts at the table
+
+### Why Pac-Man
+
+Pac-Man has four ghosts chasing you, and **each one chases differently**: one is glued to your tail, one cuts ahead to block you, one takes a shortcut from the side, and one you can never quite predict. Play long enough and you can identify them by the direction they appear from.
+
+That's exactly what table opponents should feel like — not three difficulty sliders, but **four behaviour patterns you can recognise**.
+
+There's an even better parallel: Pac-Man's ghosts are never omniscient. They only see a small slice of the maze and guess where you are. **Our bots are the same** — each one keeps its own little notebook with only what it's allowed to see. Nobody can peek at your hand.
+
+<div align="center">
+<img src="readme_img/ghost.jpg" alt="The ghosts have arrived" width="620">
+<sub>The ghosts have arrived</sub>
+</div>
+
+### Four ghosts, four playstyles
+
+| Ghost | In Pac-Man | At the table |
+|---|---|---|
+| 🔴 **Blinky** (red) | Chases your tail, speeding up as the level progresses | **Aggressive finisher**: hunts low HP, saws the barrel when a live shell is confirmed, rarely hoards |
+| 🩷 **Pinky** (pink) | Doesn't follow you — cuts to where you're heading | **Patient ambusher**: hoards key items, picks targets by threat, waits one more round |
+| 🟦 **Inky** (cyan) | Uses Blinky and your position to set up a pincer | **Information broker**: burns magnifiers and phones, goes after the strongest player |
+| 🟠 **Clyde** (orange) | Backs off when close, wanders unpredictably | **Chaotic drift**: high risk appetite, gets muddled when the odds are murky — which makes it the hardest to read |
+
+Their differences aren't scripted — they're **five tunable weights**:
+
+| Parameter | Controls |
+|---|---|
+| `aggr` | Aggression — how early it commits to a kill |
+| `risk` | Risk appetite — will it shoot a target on an unknown shell |
+| `info` | Info preference — how much it spends on scouting |
+| `hoard` | Hoarding — use items now or save them for the decisive round |
+| `pick` | Target selection — weakest / strongest / most threatening / random |
+
+Add a little noise, and the same ghost in the same position can choose differently twice. Clyde carries the most noise, so when the odds sit right at 50/50 it often does something inexplicable — very Clyde.
+
+---
+
+## How it works
+
+### 01 · How a bot sees the world: everyone keeps their own notebook
+
+If a bot could read the whole table, it wouldn't be playing cards — it'd be reading the answer key. So each bot has its own **Belief**, and only three kinds of things go in:
+
+1. **Public information**: how many live and blank shells were loaded, what came out of every ejection, who used an inverter
+2. **Private information**: the shell it saw with its own magnifier, the shells its own phone call announced
+3. **Who hit it**: who shot me, how many times (for grudges)
+
+Beliefs are isolated — if A looks through a magnifier, B never learns the result. Whenever a shell is fired or ejected, the chamber shortens, and every bot's "shell #N is X" notes shift down one slot and recompute.
+
+So "the chance the next shell is live" isn't a guess — it's a real **posterior probability**. Say there are 4 live and 2 blanks and you know shell #3 is blank: the next shell is live with probability `4 / (6 - 1) = 0.8`. Bots actually compute this and decide with it.
+
+### 02 · The decision state machine: a priority list, not a tree
+
+A bot's brain isn't a giant if-else maze. It's a plain loop that runs every frame, in four stages:
+
+```mermaid
+flowchart TD
+    T["every frame tick"] --> A["sync world state<br/>update each belief"]
+    A --> B{"item on the table?"}
+    B -- yes --> C["grab one, then place it"]
+    B -- no --> D{"a two-step action pending?"}
+    D -- yes --> E["wait for the picker<br/>send the second packet"]
+    D -- no --> F{"my turn?"}
+    F -- no --> T
+    F -- yes --> G["ask the 7 priority questions"]
+    G --> H["act once"]
+    H --> I["idle 2–4 s<br/>simulate human thinking"]
+    I --> T
+```
+
+Those seven questions are the entire decision chain. **The first "yes" triggers an action, and the rest are skipped**:
+
+```mermaid
+flowchart TD
+    Q1{"1 HP low<br/>or bag full?"} -- yes --> A1["cigarettes"]
+    Q1 -- no --> Q2{"2 don't know<br/>this shell?"}
+    Q2 -- yes --> A2["magnifier / phone"]
+    Q2 -- no --> Q3{"3 known blank?"}
+    Q3 -- yes --> A3["inverter"]
+    Q3 -- no --> Q4{"4 unknown and risky?"}
+    Q4 -- yes --> A4["beer"]
+    Q4 -- no --> Q5{"5 someone in the way?"}
+    Q5 -- yes --> A5["jammer / remote / adrenaline"]
+    Q5 -- no --> Q6{"6 live shell confirmed?"}
+    Q6 -- yes --> A6["handsaw"]
+    Q6 -- no --> A7["7 pick up and fire"]
+```
+
+That order defines the bot's "common sense": **survive first, gather intel, then optimise, then control, and only then deal damage**. Change the order and the bot turns into a mindless brawler.
+
+This structure instead of a huge tree is easier to read, tune, and explain — adding a new item means inserting one check, and nothing else changes.
+
+**Hesitation at the trigger** is modelled too: a known blank means shoot yourself (no damage, turn continues), a known live means shoot an opponent, and an unknown shell is decided by comparing probability with a personality threshold:
+
+```
+self-shot threshold = 0.32 + risk × 0.14 − aggr × 0.06
+if P(live) < threshold → shoot self
+```
+
+Blinky's high `aggr` pushes the threshold down, so it only points the gun at itself when it's quite sure. Clyde's high `risk` raises it, so it gambles more often.
+
+**Targets aren't random either.** Each bot scores every player:
+
+```
+0.38 × HP ratio + 0.27 × item count + 0.20 × "they're next" + 0.15 × "they hit me N times"
+```
+
+Once chosen, a target is **locked for 12 seconds** — real players hold grudges too. And "they hit me N times" is a genuine grudge: shoot someone and their threat score permanently rises.
+
+| Ghost | Target strategy |
+|---|---|
+| Blinky | Lowest HP first (finisher) |
+| Pinky | Highest threat score |
+| Inky | Highest HP first (strongest) |
+| Clyde | Random |
+
+**One easy-to-miss detail: two-step items.** Jammer and adrenaline aren't one-click — you use the item, the game opens a target picker, and only then do you pick. A bot can't fire both packets at once or the game rejects it. So the code keeps a small "pending action" state: who acts, what they're doing, when to wait, and when to give up. If the window closes, it cleans up after itself instead of freezing the table.
+
+### 03 · Why it has to start from the launcher
+
+This is the most counter-intuitive part of the project: **you can't just double-click the game and get a bot table.**
+
+The multiplayer table entry is a debugging switch hidden in the code, off by default; and the bot code isn't in the game package at all. To make it run, a few things have to be welded on right before the game starts:
+
+| Step | Vanilla reality | What the launcher does | Why only it can |
+|---|---|---|---|
+| 1. Reach the multiplayer table | `mp_debugging = false`, no UI for it | Opens the game exe and flips one byte inside the packed script | The switch has no UI — it only exists in the file |
+| 2. Make the game load our code | The game only loads what's in its own package | Writes an `override.cfg` declaring an extra startup script | That config needs a **local absolute path** — different on every PC |
+| 3. Tell the bots how to play this match | The game has no idea how many seats, who sits where, which rules | Generates `BotTableRuntime.json` into the game folder | The "mission brief" is written from your checkboxes |
+| 4. Actually put the bots at the table | Bot code isn't in the game package | After startup, **compiles** `bot_driver.gd` from the path in the json and attaches it | Only the launcher knows where `mods` lives |
+| 5. Give you back a vanilla game | — | Watches the process, restores the exe and deletes the config on exit | Forget to restore and Steam launches land in debug mode |
+
+In one sentence: **the launcher doesn't "launch the game" — it straps an exoskeleton onto it, helps it to the table, and takes it off afterwards.**
+
+**Why is the patch safe?** The game is a Godot single-file exe, and the script source sits unencrypted at the end of the file. The launcher does exactly one thing: turns `var mp_debugging = false` into `var mp_debugging = true ` (one trailing space). **Same byte count**, so no offsets, file tables or checksums need to change; restoring just writes the same bytes back. No memory reading, no DLL injection, no hooks — and the patch is read back and verified before finishing.
+
+**Does that make the bots cheaters?** No — they don't even have a channel for it. Every bot action is a standard request packet (grab, use item, pick up, shoot, secondary interaction) validated by the game's own logic and then broadcast. Everything a bot knows is something a human in that seat could see. **If a human couldn't make that play, neither can the bot.**
+
+### 04 · Why the spectator HUD is a separate window
+
+The game renders at `960×540` and stretches to your monitor, so anything drawn inside its own canvas looks blurry.
+
+So spectator mode steps outside: the bot writes the table state into a small json every 0.2 seconds, and a **native window** renders it — vector-crisp text at 1080p/2K/4K. It uses Windows extended window styles to be 100% click-through, never steal focus, and stay out of the taskbar. It hides when you alt-tab away, snaps back to the game's top-right corner when you return, and **`H`** toggles it.
+
+---
+
+## Files
+
+| File | Role |
+|---|---|
+| `bot_launcher.pyw` | Dark GUI launcher (double-click) |
+| `mods/bot_arena.gd` | First hop inside the game: validate config, restore locale, inject rules, switch to the table scene |
+| `mods/bot_driver.gd` | The bot brain: beliefs, persona weights, all nine item protocols, decision state machine |
+| `hud_overlay.py` | High-DPI click-through spectator overlay |
+| `presets_manager.py` | Rule data model, five built-in presets, `presets.json` persistence |
+| `preset_editor.py` | Rule editor dialog |
+| `br_patch_tool.py` | Parse the embedded game package, inspect state, equal-length byte patching and restore |
+| `presets.json` | Your saved custom rules (travels with the folder) |
+| `BOT_DEMO.md` | Detailed usage and design notes (feature list, parameter tables, logs) |
+| `readme_img/` | Images used by the README |
+
+## Limitations
+
+- **Windows only** — the patch touches an exe and the overlay uses Win32 APIs
+- **Four players max** — the game itself has four seats
+- **You need the game** — no game files are bundled or distributed
+- **Coexists with other mods** — `override.cfg` is merged and only manages its own line; the exe patch is equal-length and reverted on exit
+
+## License
+
+Released under the **GNU General Public License v3.0** — full terms in [LICENSE](LICENSE).
+
+You're free to use, modify and redistribute it, provided derivative distributions stay open under the same license.
+
+---
+
+<div align="center">
+
+### Built with
+
+This project was built with the help of:
+
+![Gemini 4 Carbon](https://img.shields.io/badge/Gemini_4-Carbon-8E75B2)
+![Gemini 4 Neon](https://img.shields.io/badge/Gemini_4-Neon-4285F4)
+![DeepSeek V4.1 Flash 1017](https://img.shields.io/badge/DeepSeek-V4.1_Flash_1017-4D6BFE)
+
+<sub>Unofficial project, not affiliated with the game's developers. For single-player entertainment — please buy the game.</sub>
+
+</div>

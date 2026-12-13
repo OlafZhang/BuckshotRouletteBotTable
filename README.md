@@ -17,6 +17,8 @@
 ![Gemini 4 Neon](https://img.shields.io/badge/Gemini_4-Neon-4285F4)
 ![DeepSeek V4.1 Flash 1017](https://img.shields.io/badge/DeepSeek-V4.1_Flash_1017-4D6BFE)
 
+<a href="README.en.md">English</a> · **简体中文**
+
 </div>
 
 ---
