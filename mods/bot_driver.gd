@@ -2098,15 +2098,16 @@ func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: i
 
 # ---------------------------------------------------------------- 目标与威胁
 func _update_focus(t: int, now: int) -> int:
-	var cur := int(_focus_by_seat.get(t, -1))
-	if cur >= 0 and cur != t:
-		var cp = _seat_by_socket(cur)
+	var prev := int(_focus_by_seat.get(t, -1))
+	if prev >= 0 and prev != t:
+		var cp = _seat_by_socket(prev)
 		if is_instance_valid(cp) and int(cp.health_current) > 0 and now - int(_focus_tick.get(t, 0)) < 12000:
-			return cur
+			return prev
 	var picked := _choose_focus(t)
 	_focus_by_seat[t] = picked
 	_focus_tick[t] = now
-	if picked >= 0:
+	# 12 秒到期后重选到同一目标时不要重复记事件，否则 feed / 流水里会出现连串相同的「锁定目标」
+	if picked >= 0 and picked != prev:
 		print("[DRV] ", _role(t).get("label"), "(s", t, ") 锁定目标 -> ", _role(picked).get("label"), "(s", picked, ") 威胁=", snappedf(_threat_of(t, picked), 0.01))
 		_note("%s 锁定目标 → %s" % [_role(t).get("label"), _role(picked).get("label")])
 	return picked
@@ -2309,6 +2310,15 @@ func _drive_secondary() -> void:
 		# 偷到逆变器时，全局计数会下降，但这一发并没有被翻转；记下来供 _on_inverter_observed 排除。
 		_last_steal_iid = target_iid
 		_last_steal_at = now
+		if target_iid == ITEM_BEER:
+			# 偷来的啤酒会被游戏立刻喝掉：先挂上待确认动作，
+			# 退弹时才能记成「喝啤酒，退掉一发…」而不是「打出」。
+			_shot_kind = "beer"
+			_shot_socket = s
+			_shot_at = now
+			_eject_pending_socket = s
+			_eject_pending_kind = "beer"
+			_eject_pending_at = now
 
 		# 衔接偷来道具产生的私密信息或二次交互
 		_pending_secondary.clear()
@@ -2735,6 +2745,14 @@ func _write_hud_state(force: bool) -> void:
 	var start := maxi(0, _hud_log.size() - HUD_FEED_LINES)
 	for i in range(start, _hud_log.size()):
 		feed.append(_hud_log[i])
+	# agent 等待外部指令时，血量/道具/feed 都不变，面板会定格。
+	# 导出一个会随时间变化的等待毫秒数，让面板每 0.2 秒都有新数据可渲染。
+	var agent_turn := false
+	var agent_wait_ms := 0
+	if _agent_enabled and _agent_seat >= 0:
+		agent_turn = int(game_state.get("MAIN_active_current_turn_socket")) == _agent_seat
+		if agent_turn and _agent_deadline > 0:
+			agent_wait_ms = maxi(0, _agent_deadline - _now())
 
 	var payload := {
 		"visible": (not _hud_user_hidden) and (not _hud_should_hide()),
@@ -2747,6 +2765,10 @@ func _write_hud_state(force: bool) -> void:
 		"sequence": _hud_sequence_public(),
 		"seats": _hud_seats_payload(),
 		"feed": feed,
+		"agent_enabled": _agent_enabled,
+		"agent_turn": agent_turn,
+		"agent_seq": _agent_seq,
+		"agent_wait_ms": agent_wait_ms,
 	}
 	var text := JSON.stringify(payload)
 	if not force and text == _hud_last_json:

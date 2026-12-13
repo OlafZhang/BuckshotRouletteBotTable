@@ -285,7 +285,10 @@ class SpectatorHudOverlay(tk.Toplevel):
         sh = int(st.get("starting_health", -1))
         hp_txt = f"初始 {sh} 血" if sh > 0 else "随机血量"
         stage = str(st.get("stage", "对枪中"))
-        self.info_lbl.configure(text=f"{hp_txt} · {stage}")
+        # agent 等待外部指令时显示倒计时，避免面板在 45 秒等待里完全定格
+        wait_ms = int(st.get("agent_wait_ms", 0) or 0)
+        wait_txt = f" · 等 AGENT {max(0, wait_ms // 1000)}s" if wait_ms > 0 else ""
+        self.info_lbl.configure(text=f"{hp_txt} · {stage}{wait_txt}")
 
         if bool(st.get("sawed_off", False)):
             if not self.saw_badge.winfo_manager():
