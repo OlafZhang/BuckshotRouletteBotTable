@@ -36,11 +36,14 @@ const UNKNOWN := -1
 
 ## 四鬼性格权重
 const PERSONAS := {
-	"Blinky": {"aggr": 1.75, "risk": 0.35, "info": 0.65, "hoard": 0.05, "patience": 0.10, "noise": 0.05, "pick": "weakest"},
-	"Pinky":  {"aggr": 1.00, "risk": 0.65, "info": 1.15, "hoard": 0.85, "patience": 0.75, "noise": 0.05, "pick": "threat"},
-	"Inky":   {"aggr": 1.05, "risk": 0.85, "info": 1.80, "hoard": 0.25, "patience": 0.35, "noise": 0.05, "pick": "strongest"},
-	"Clyde":  {"aggr": 0.80, "risk": 1.45, "info": 0.85, "hoard": 0.30, "patience": 0.20, "noise": 0.55, "pick": "random"},
-	"Human":  {"aggr": 1.20, "risk": 0.80, "info": 1.20, "hoard": 0.20, "patience": 0.40, "noise": 0.08, "pick": "threat"},
+	# aware：注意到「别人那几枪」的概率。自己的动作必然注意到。
+	#        这不是作弊开关，而是注意力——真人也会漏记对家打出的是实是空。
+	# infer：推断力。剩余弹序只剩一类时，它愿不愿意把整条弹序补全。
+	"Blinky": {"aggr": 1.75, "risk": 0.35, "info": 0.65, "hoard": 0.05, "patience": 0.10, "noise": 0.05, "pick": "weakest", "aware": 0.95, "infer": 0.80},
+	"Pinky":  {"aggr": 1.00, "risk": 0.65, "info": 1.15, "hoard": 0.85, "patience": 0.75, "noise": 0.05, "pick": "threat", "aware": 0.88, "infer": 0.90},
+	"Inky":   {"aggr": 1.05, "risk": 0.85, "info": 1.80, "hoard": 0.25, "patience": 0.35, "noise": 0.05, "pick": "strongest", "aware": 0.99, "infer": 1.00},
+	"Clyde":  {"aggr": 0.80, "risk": 1.45, "info": 0.85, "hoard": 0.30, "patience": 0.20, "noise": 0.55, "pick": "random", "aware": 0.68, "infer": 0.45},
+	"Human":  {"aggr": 1.20, "risk": 0.80, "info": 1.20, "hoard": 0.20, "patience": 0.40, "noise": 0.08, "pick": "threat", "aware": 1.00, "infer": 1.00},
 }
 
 var main: Node = null
@@ -99,10 +102,18 @@ var _last_winner := -1           # 最近一场的赢家 socket（-1 表示还�
 var _belief := {}                # socket -> {"live": int, "blank": int, "known": Dictionary}
 var _shell_table := {}           # socket -> [{value, src, flipped}] 弹序表（原始值；逆变器只记翻转次数）
 var _known_src := {}             # socket -> {offset: "magnifier"|"phone"|"inference"|"inverted"}
+# 每个座位自己的观察账本：公开事件不是「驱动替所有人记」，而是逐个座位决定记不记得住。
+var _obs_noticed := {}           # socket -> 累计注意到的公开事件数
+var _obs_missed := {}            # socket -> 累计漏看的公开事件数
+var _obs_missed_at := {}         # socket -> 最近一次漏看的时间戳（调试用）
+var _unreliable := {}            # socket -> 本轮账目是否已被漏看污染（污染后不再用计数推断）
 var _agent_last_result := {}     # 自己最近一次开枪 / 啤酒的实际结果，回执给外部
 var _agent_game_over_sent := false
 var _agent_just_died := false
 var _prev_len := -1
+var _prev_seq0 := ""             # 上一帧弹夹首发的真实值：这一帧被打出的就是它
+var _ejected_live := 0           # 本轮已打出的实弹数（配比校验用）
+var _ejected_blank := 0          # 本轮已打出的空包数
 var _prev_round_idx := -99
 var _prev_inverter_total := 0
 var _phone_used_this_shot := false
@@ -548,29 +559,132 @@ func _init_beliefs(live: int, blank: int) -> void:
 	_belief.clear()
 	_known_src.clear()
 	_shell_table.clear()
+	_obs_noticed.clear()
+	_obs_missed.clear()
+	_obs_missed_at.clear()
+	_unreliable.clear()
 	for s in _active_seats:
-		var known := {}
-		if live == 0 and blank > 0:
-			for i in range(blank):
-				known[i] = BLANK
-		elif blank == 0 and live > 0:
-			for i in range(live):
-				known[i] = LIVE
-		_belief[s] = {"live": live, "blank": blank, "known": known}
-		# 弹序表：与当前弹夹逐位对齐，逆变器不写值、只记翻转次数
-		var table := []
-		for i in range(live + blank):
-			table.append({"value": UNKNOWN, "src": "", "flipped": 0})
-		if live == 0 and blank > 0:
-			for it in table:
-				it["value"] = BLANK
-				it["src"] = "inference"
-		elif blank == 0 and live > 0:
-			for it in table:
-				it["value"] = LIVE
-				it["src"] = "inference"
-		_shell_table[s] = table
-		_table_sync_known(s)
+		_init_seat_belief(int(s), live, blank, live + blank)
+
+
+## 单个座位从「公开装填配比」重建自己的信念与弹序表。
+## 配比是桌面上人人可见的大字，所以这一步对所有座位是同一个起点；
+## 从这里往后，每次开枪都只交给各个座位自己处理，信念才开始分叉。
+func _init_seat_belief(s: int, live: int, blank: int, n: int) -> void:
+	_belief[s] = {"live": live, "blank": blank, "known": {}}
+	_unreliable[s] = false   # 新的一轮重新记账，账目从未污染开始
+	# 弹序表：与当前弹夹逐位对齐，逆变器不写值、只记翻转次数
+	var table := []
+	for _i in range(n):
+		table.append({"value": UNKNOWN, "src": "", "flipped": 0})
+	if live == 0 and blank > 0:
+		for it in table:
+			it["value"] = BLANK
+			it["src"] = "inference"
+	elif blank == 0 and live > 0:
+		for it in table:
+			it["value"] = LIVE
+			it["src"] = "inference"
+	_shell_table[s] = table
+	_table_sync_known(s)
+
+
+## 这个座位有没有「注意到」一次公开事件。
+## 自己动手的那一下必然看见；别人的动作按 aware 概率——注意力低的 Bot 会漏记，
+## 几手之后各自的 belief 就自然分叉，而不是全场共用一份。
+func _notices(s: int, kind: String, actor: int) -> bool:
+	if s == actor:
+		return true
+	var w := clampf(float(_persona(s).get("aware", 1.0)), 0.0, 1.0)
+	if kind == "invert":
+		w = clampf(w + 0.08, 0.0, 1.0)   # 逆变器有音效和翻转动效，比空放一枪更显眼
+	return randf() < w
+
+
+## 把一次公开事件推给某个座位的私有信念：信不信、记不记得，由这个座位自己决定。
+func _observe_seat(s: int, ev: Dictionary) -> void:
+	match String(ev.get("kind", "")):
+		"load":
+			_init_seat_belief(s, int(ev.get("live", 0)), int(ev.get("blank", 0)), int(ev.get("n", 0)))
+		"eject":
+			_observe_eject(s, ev)
+		"invert":
+			if _notices(s, "invert", int(ev.get("actor", -1))):
+				_obs_noticed[s] = int(_obs_noticed.get(s, 0)) + 1
+				_apply_invert_seat(s)
+			else:
+				_obs_missed[s] = int(_obs_missed.get(s, 0)) + 1
+				_obs_missed_at[s] = _now()
+
+
+## 取某个已知弹位的证据来源（magnifier / phone / inference / inverted）。
+func _known_src_of(s: int, offset: int) -> String:
+	if not _known_src.has(s):
+		return ""
+	var m: Dictionary = _known_src[s]
+	return String(m.get(offset, ""))
+
+
+## 一次「打出一发」对某个座位意味着什么。漏看的人只能按自己当下的后验猜，
+## 猜错的那一份偏差会留在信念里，直到自己开枪校准、或推断自愈把它清掉。
+func _observe_eject(s: int, ev: Dictionary) -> void:
+	var b := _belief_of(s)
+	var shell := String(ev.get("shell", ""))
+	var delta := maxi(1, int(ev.get("delta", 1)))
+	var n := int(ev.get("n", 0))
+	var actual := int(ev.get("actual", UNKNOWN))
+	var from_driver := bool(ev.get("from_driver", false))
+	var noticed := _notices(s, "eject", int(ev.get("actor", -1)))
+
+	if noticed:
+		_obs_noticed[s] = int(_obs_noticed.get(s, 0)) + 1
+		if shell == "live":
+			b["live"] = maxi(0, int(b["live"]) - delta)
+		elif shell == "blank":
+			b["blank"] = maxi(0, int(b["blank"]) - delta)
+	else:
+		_obs_missed[s] = int(_obs_missed.get(s, 0)) + 1
+		_obs_missed_at[s] = _now()
+		# 从这一刻起，这个座位的账目不再可信：它可能会继续按比例猜，
+		# 但本轮不许再拿这份账目去下「必是实弹/必是空包」的结论。
+		_unreliable[s] = true
+		# 没看清这一发，就**不动账面**——硬猜着扣一个，等于往账本里掺进一个
+		# 可能错的数，而后面每一次推断都会拿这个错数当真，最后产出假的 0% / 100%。
+		# 宁可让账面上多留几发「不知道」，让概率退回按原始配比估，也不要制造
+		# 一个确信的错误。这一点是参考 MoreRollers 的 split_bot 定下来的：
+		# 公开信息精确记账，不确定就承认不确定。
+		var src0 := _known_src_of(s, 0)
+		var evidence := src0 == "magnifier" or src0 == "phone"
+		var k0 := _known_at(s, 0)
+		if evidence and k0 == LIVE:
+			b["live"] = maxi(0, int(b["live"]) - 1)
+		elif evidence and k0 == BLANK:
+			b["blank"] = maxi(0, int(b["blank"]) - 1)
+
+	# 弹夹物理上少了一发：所有人都要推进自己的表（这是事实，不是信念）。
+	# 校准必须发生在 shift 之前，否则会拿下一发去和这一发比对，必然不符。
+	if noticed and from_driver:
+		_table_calibrate(s, actual)
+	_table_shift(s, delta)
+	_table_align(s, n)
+	_table_infer(s)
+
+
+## 逆变器翻转「当前这一发」，只改这个座位自己表里的翻转计数。
+func _apply_invert_seat(s: int) -> void:
+	var b := _belief_of(s)
+	var k0 := _known_at(s, 0)
+	var t := _table_of(s)
+	if not t.is_empty():
+		t[0]["flipped"] = int(t[0]["flipped"]) + 1
+	if k0 == LIVE:
+		b["live"] = maxi(0, int(b["live"]) - 1)
+		b["blank"] = int(b["blank"]) + 1
+	elif k0 == BLANK:
+		b["blank"] = maxi(0, int(b["blank"]) - 1)
+		b["live"] = int(b["live"]) + 1
+	_table_sync_known(s)
+	_table_infer(s)
 
 
 ## 弹序表：这一次装填里每一发（按打出的先后）的原始值、来源、被逆变器翻过几次。
@@ -627,6 +741,10 @@ func _table_align(s: int, n: int) -> void:
 ## 剩余实弹全被标出来时，剩下的必然是空包（反之亦然）——弹序表实时更新。
 ## 只要有某一发被逆变器翻过，实际属性就与原始值错位，这时不做推断，免得标错。
 func _table_infer(s: int) -> void:
+	# 账目被漏看污染后，整段推断不可信：宁可不知道，也不要产出一个假的「必是空包」。
+	# 自愈也一并跳过——它同样依赖被污染的计数，清了也只是把脏账换个花样。
+	if bool(_unreliable.get(s, false)):
+		return
 	var t := _table_of(s)
 	if t.is_empty():
 		return
@@ -664,6 +782,14 @@ func _table_infer(s: int) -> void:
 		return
 	if unknown <= 0:
 		return
+	# 推断力：未知位太多时，低推断力的 Bot 不会主动把整条弹序补全。
+	# 这不改变概率（_p_live_for 仍按配比算），只决定它敢不敢下「确定」注。
+	# 于是同一手牌下，Inky 会说「下一发必是空包」，Clyde 还在一脸茫然。
+	var ability := clampf(float(_persona(s).get("infer", 1.0)), 0.0, 1.0)
+	if ability < 0.999:
+		var max_unknown := int(round(1.0 + 11.0 * ability))
+		if unknown > max_unknown:
+			return
 	# 只有当「未知位数恰好等于尚未标出的那一类」时才敢推断。
 	# 用 >= 的话，一旦 live/blank 被校正循环削到 0，条件会恒真，
 	# 把剩余未知位一律标成同一类（会输出假的「下一发确认」，实际打出相反结果）。
@@ -740,6 +866,10 @@ func _known_at(s: int, offset: int) -> int:
 	var k: Dictionary = b["known"]
 	if k.has(offset):
 		return int(k[offset])
+	# 账目被漏看污染过：承认自己记不清了，不再拿计数替自己下结论。
+	# 这时只有 known 里的实物证据（放大镜 / 电话）还算数，其余一律 UNKNOWN。
+	if bool(_unreliable.get(s, false)):
+		return UNKNOWN
 	var live := int(b["live"])
 	var blank := int(b["blank"])
 	if live + blank <= offset:
@@ -778,9 +908,16 @@ func _p_live_for(s: int) -> float:
 	var rem_live := maxi(0, live - known_live_later)
 	var rem_blank := maxi(0, blank - known_blank_later)
 	var rem_total := rem_live + rem_blank
+	var p := 0.5
 	if rem_total <= 0:
-		return clampf(float(live) / float(total), 0.0, 1.0)
-	return clampf(float(rem_live) / float(rem_total), 0.0, 1.0)
+		p = clampf(float(live) / float(total), 0.0, 1.0)
+	else:
+		p = clampf(float(rem_live) / float(rem_total), 0.0, 1.0)
+	# 账目被漏看污染过：这份比例只能当参考，不许输出 0/1 这种「确定」结论。
+	# 往 0.5 收 35%，让它保留一点「我也拿不准」的余地。
+	if bool(_unreliable.get(s, false)):
+		p = clampf(0.5 + (p - 0.5) * 0.65, 0.05, 0.95)
+	return p
 
 
 func _on_round_changed(new_round: int) -> void:
@@ -795,6 +932,7 @@ func _on_round_changed(new_round: int) -> void:
 	_phone_used_this_shot = false
 	_inverted_this_shot = false
 	_prev_len = -1
+	_prev_seq0 = ""
 	_load_seq = 0
 	_load_pending_at = 0
 	_eject_pending_socket = -1
@@ -819,21 +957,11 @@ func _on_inverter_observed() -> void:
 		print("[DRV] 逆变器计数下降来自肾上腺素偷取，跳过翻转")
 		return
 	_inverted_this_shot = true
-	for s in _belief.keys():
-		var b: Dictionary = _belief[s]
-		var k0 := _known_at(int(s), 0)
-		# 逆变器只翻转「当前这一发」的实际属性：弹序表保留原始值，仅累加翻转次数
-		var t := _table_of(int(s))
-		if not t.is_empty():
-			t[0]["flipped"] = int(t[0]["flipped"]) + 1
-		if k0 == LIVE:
-			b["live"] = maxi(0, int(b["live"]) - 1)
-			b["blank"] = int(b["blank"]) + 1
-		elif k0 == BLANK:
-			b["blank"] = maxi(0, int(b["blank"]) - 1)
-			b["live"] = int(b["live"]) + 1
-		_table_sync_known(int(s))
-		_table_infer(int(s))
+	# 逆变器不是「驱动替所有人记一笔」，而是各自看到、各自翻各自的表。
+	# 使用者必然知道（自己扣的），旁观者按 aware 概率——走神的人会以为那一发没被翻过。
+	var ev := {"kind": "invert", "actor": int(game_state.get("MAIN_active_current_turn_socket"))}
+	for s in _active_seats:
+		_observe_seat(int(s), ev)
 
 
 func _track() -> void:
@@ -877,6 +1005,12 @@ func _track() -> void:
 	if not (seq is Array):
 		return
 	var n: int = seq.size()
+	# 上一帧的弹夹首发，就是这一帧被打出或退掉的那一发。
+	# 这比轮询 MAIN_shell_to_eject / MAIN_shooter_shell 可靠得多：
+	# 那两个字段在打出后会有一段时间还挂着上一发的值，
+	# 一旦读成残留，belief 就被灌进一个错误的弹种，后面全会跟着错。
+	var seq0_prev := _prev_seq0
+	_prev_seq0 = String(seq[0]) if n > 0 else ""
 
 	# 新装填：仅从公开的配比包重置各座位 Belief
 	if _prev_len < 0 or n > _prev_len:
@@ -906,11 +1040,14 @@ func _track() -> void:
 				return
 			print("[DRV] 公开配比包 3 秒未到齐，按现有计数初始化：", live, " 实 / ", blank, " 空（弹夹 ", n, "）")
 		_load_pending_at = 0
-		_init_beliefs(live, blank)
-		# 兜底初始化时 live+blank 可能仍不等于 n，把表补到弹夹长度，避免偏移错位。
+		# 装填配比是桌面上的公开大字：这一条对所有座位同源，是「公平的」起点。
+		# 从这里往后每开一枪，都只推给各座位自己的观察管线，信念才开始分叉。
+		var load_ev := {"kind": "load", "live": live, "blank": blank, "n": n}
 		for s in _active_seats:
-			_table_align(int(s), n)
+			_observe_seat(int(s), load_ev)
 		_round_loaded = {"live": live, "blank": blank}
+		_ejected_live = 0
+		_ejected_blank = 0
 		_load_seq += 1
 		_log_event(
 			"第 %d 场 · 第 %d 轮装填：%d 实 %d 空" % [
@@ -925,9 +1062,28 @@ func _track() -> void:
 
 	# 打掉或啤酒退掉了一发：使用同时覆盖开枪与啤酒的公开字段 MAIN_shell_to_eject
 	if n < _prev_len:
-		var shell := String(game_state.get("MAIN_shell_to_eject"))
+		# 首选「上一帧的弹夹首发」：它与这次 n 的减少是同一发，不会读到残留。
+		# 只有在上一帧没记到首发时，才退回轮询那两个可能滞后的字段。
+		var shell := seq0_prev
 		if shell != "live" and shell != "blank":
-			shell = String(game_state.get("MAIN_shooter_shell"))
+			shell = String(game_state.get("MAIN_shell_to_eject"))
+			if shell != "live" and shell != "blank":
+				shell = String(game_state.get("MAIN_shooter_shell"))
+		# 最后一道硬约束：一轮装填的实弹/空包总数是公开且固定的。
+		# 如果这次读到的弹种会让本轮某一类超过装填量，那一定是读到了上一发的残留值，
+		# 按另一类处理——配比是铁的，字段会骗人。
+		var loaded_total := int(_round_loaded.get("live", 0)) + int(_round_loaded.get("blank", 0))
+		if loaded_total > 0 and (shell == "live" or shell == "blank"):
+			if shell == "live" and int(_ejected_live) >= int(_round_loaded.get("live", 0)):
+				print("[DRV] 实弹数已到装填上限，这一发按空包处理（读到的是残留值）")
+				shell = "blank"
+			elif shell == "blank" and int(_ejected_blank) >= int(_round_loaded.get("blank", 0)):
+				print("[DRV] 空包数已到装填上限，这一发按实弹处理（读到的是残留值）")
+				shell = "live"
+		if shell == "live":
+			_ejected_live += 1
+		elif shell == "blank":
+			_ejected_blank += 1
 		# 开枪/退弹的人就是当前回合的人。人类玩家走原版 UI 发包，驱动拦不到请求包，
 		# 只盯 _shot_socket 的话人类打出的每一发都会被记成「有人」。
 		var actor_socket := int(game_state.get("MAIN_active_current_turn_socket"))
@@ -981,29 +1137,20 @@ func _track() -> void:
 		# 只有驱动自己发起的那一枪才知道打的是谁；人类打的枪目标未知，留 -1 交给伤害归属兜底
 		_eject_target = _shot_target if from_driver else -1
 		_eject_at = _now()
-		for s in _belief.keys():
-			var b: Dictionary = _belief[s]
-			if shell == "live" and int(b["live"]) > 0:
-				b["live"] = int(b["live"]) - 1
-			elif shell == "blank" and int(b["blank"]) > 0:
-				b["blank"] = int(b["blank"]) - 1
-			# 校正总数不超实际余量
-			while int(b["live"]) + int(b["blank"]) > n:
-				if int(b["live"]) >= int(b["blank"]) and int(b["live"]) > 0:
-					b["live"] = int(b["live"]) - 1
-				elif int(b["blank"]) > 0:
-					b["blank"] = int(b["blank"]) - 1
-				else:
-					break
-			# 先用实际值校准「即将打出的那一发」（此时它还在表首），再把它移出表。
-			# 顺序反了会拿 shift 之后的下一发去和这一发比较，必然不符，把整张表误清空。
-			# 人类玩家走原版 UI 发包，可能读到上一发的残留值，
-			# 所以只相信驱动自己发起的那一发。
-			_table_calibrate(s, actual if from_driver else UNKNOWN)
-			# 弹序表：移除已打出的那几发，再按剩余配比推断
-			_table_shift(s, delta_n)
-			_table_align(s, n)
-			_table_infer(s)
+		# 这一发交给每个座位自己「看」：看清了就精确扣自己那份配比，
+		# 走神了只能按自己的后验猜——于是不同座位从这里开始各记各的账。
+		# 校准只发生在看清 + 驱动自己打出的那一发（人类发包可能读到上一发的残留值）。
+		var eject_ev := {
+			"kind": "eject",
+			"shell": shell,
+			"delta": delta_n,
+			"n": n,
+			"actual": actual,
+			"from_driver": from_driver,
+			"actor": actor_socket,
+		}
+		for s in _active_seats:
+			_observe_seat(int(s), eject_ev)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
 		_pending_info.clear()
@@ -2555,6 +2702,20 @@ func _heartbeat() -> void:
 		" 公开余弹 ", b0["live"], "实/", b0["blank"], "空",
 		" | ", "  ".join(parts)
 	)
+	# 各自信念：分叉程度一眼可见。数字不一样 = 有人漏记了这一枪，各记各的账。
+	var books := PackedStringArray()
+	for s in _active_seats:
+		var sb := _belief_of(int(s))
+		var missed := int(_obs_missed.get(int(s), 0))
+		books.append(
+			"%s %d实/%d空%s" % [
+				String(_role(int(s)).get("label", "s%d" % int(s))),
+				int(sb["live"]),
+				int(sb["blank"]),
+				("(漏%d)" % missed) if missed > 0 else "",
+			]
+		)
+	print("[DRV] 各自信念：", "  ".join(books))
 
 
 # ---------------------------------------------------------------- 观战 HUD 状态导出
