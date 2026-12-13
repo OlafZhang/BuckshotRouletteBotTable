@@ -257,7 +257,7 @@ class SpectatorHudOverlay(tk.Toplevel):
         cur_r = max(1, int(st.get("round", 1)))
         tot_r = max(1, int(st.get("total_rounds", 3)))
         order = "↻ 顺时针" if str(st.get("order", "CW")) == "CW" else "↺ 逆时针"
-        self.round_badge.configure(text=f"第 {cur_r}/{tot_r} 回合 · {order}")
+        self.round_badge.configure(text=f"第 {cur_r}/{tot_r} 场 · {order}")
 
         sh = int(st.get("starting_health", -1))
         hp_txt = f"初始 {sh} 血" if sh > 0 else "随机血量"
@@ -288,10 +288,11 @@ class SpectatorHudOverlay(tk.Toplevel):
             ).pack(side="left")
         else:
             live_n = sum(1 for x in seq if str(x) == "live")
-            blank_n = len(seq) - live_n
+            blank_n = sum(1 for x in seq if str(x) == "blank")
+            unk_n = len(seq) - live_n - blank_n
             self.mag_total_lbl.configure(text=f"弹夹 {len(seq)} 发")
             self.live_cnt_lbl.configure(text=f"{live_n} 实")
-            self.blank_cnt_lbl.configure(text=f"{blank_n} 空")
+            self.blank_cnt_lbl.configure(text=f"{blank_n} 空" + (f" · {unk_n} ?" if unk_n else ""))
 
             tk.Label(
                 self.shells_frame,
@@ -302,9 +303,14 @@ class SpectatorHudOverlay(tk.Toplevel):
             ).pack(side="left", padx=(0, 6))
 
             for idx, shell in enumerate(seq[:10]):
-                is_live = str(shell) == "live"
-                pill_bg = C_LIVE if is_live else C_BLANK
-                border_col = C_GOLD if idx == 0 else (C_LIVE if is_live else C_BLANK)
+                s = str(shell)
+                if s == "live":
+                    pill_bg, shell_bg, glyph = C_LIVE, C_LIVE, "实"
+                elif s == "blank":
+                    pill_bg, shell_bg, glyph = C_BLANK, C_BLANK, "空"
+                else:
+                    pill_bg, shell_bg, glyph = C_DIM, C_SURFACE_DIM, "?"
+                border_col = C_GOLD if idx == 0 else shell_bg
                 border_w = 2 if idx == 0 else 1
                 box = tk.Frame(
                     self.shells_frame,
@@ -315,7 +321,7 @@ class SpectatorHudOverlay(tk.Toplevel):
                 box.pack(side="left", padx=(0, 4))
                 tk.Label(
                     box,
-                    text="实" if is_live else "空",
+                    text=glyph,
                     bg=pill_bg,
                     fg="#ffffff",
                     font=("Microsoft YaHei UI", 8, "bold"),

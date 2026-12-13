@@ -91,6 +91,52 @@ Close the game when you're done and **the launcher restores the vanilla install 
 - **As a player**: play normally; bots wait their turn and never take yours
 - **Spectating**: a crisp live panel floats in the top-right with the full shell order, everyone's HP and items, and the last three decisions; **press `H` in-game to toggle it**
 
+### Let an AI take the seat
+
+Besides the launcher, there is a command-line entry point, `bot_agent.py`. Any agent that can open a terminal (Claude Code, Codex, any DSH agent, or you typing by hand) can start a table, sit in seat 0 and actually play a match, then restore the game to vanilla.
+
+```bash
+python bot_agent.py play                 # start: 4-player table, AGENT takes the first-person seat
+python bot_agent.py wait                 # wait for my turn, print everything I can see
+python bot_agent.py act use magnifier    # use the magnifier
+python bot_agent.py act pickup           # pick up the shotgun
+python bot_agent.py act shoot 2          # shoot seat 2; shoot 0 to shoot yourself
+python bot_agent.py act plan "use handsaw" "pickup" "shoot 2"   # a whole combo at once
+python bot_agent.py stop                 # finish: close the game, restore exe and override.cfg
+```
+
+It sends exactly the same request packets as the built-in bots; only the choice of play comes from the model outside:
+
+| Command | What it does |
+|---|---|
+| `play` | Writes `BotTableRuntime.json`, patches the exe, launches the game, marks the first-person seat as `AGENT` |
+| `wait` | Blocks until it is really my turn (skipping animation waits), then prints the table; `--json` for raw data |
+| `act` | Submits `pickup` / `shoot <seat>` / `use <item> [target]` / `pass` and waits for confirmation |
+| `act plan` | Submits a whole combo; the driver executes it step by step at the same human pace |
+| `status` | Session, process and latest observation |
+| `stop` | End the game and restore |
+
+**Item grabbing is not the model's job.** Crate opening, item distribution and placing are all handled by the driver, so a slow model only has to read the table and decide on its own turn.
+
+`wait` hands the model exactly what a human sitting there could see:
+
+- **Which round and phase**: round N of M, and whether the table is loading, dealing items, in the gunfight or settling
+- **What happened since my last action**: a running log of the table (who fired, live or blank, who took how much damage, which items were used, who got jammed)
+- **How the magazine looks**: shells loaded this round, shells still in the chamber, public ratio, the probability that the next one is live, and a **shell table** — every shell's value plus where that knowledge came from (magnifier, phone, inference), with inverter flips marked `flip N` while the table keeps the original value
+- **The result of my last action**: whether that shot or that beer actually came out live or blank
+- **What I may do now**: legal items, shootable targets, and how to chain them
+- **Game over**: when the whole match ends, `wait` reports it immediately instead of timing out
+
+Safety nets:
+
+- **Stale actions are rejected**: every observation carries a `seq`; an action submitted against an old observation is refused instead of firing a shot nobody asked for
+- **The table never stalls**: if no external action arrives within `--timeout` (45 s by default), the built-in policy takes that step over; `play --auto --watch` hands the whole match to the built-in bots to validate your setup
+- **Same pacing as the built-in bots**: pick-ups, items and grab/place actions still wait for their animations, so a fast model cannot chain actions into nonsense; `act plan` walks the same steps at the same pace
+- **Plans stay safe**: if a step in `act plan` becomes illegal the driver stops the plan and logs it; if the turn has already passed, the remaining steps are dropped
+- **"Confirmed" and "inferred" are kept apart**: `wait` words the next shell differently depending on where the knowledge came from — a *confirmed* shell was actually seen (magnifier or phone) and is safe to bet on, while an *inferred* one is only extrapolated from the remaining ratio and may be overturned by the very next shot. The driver only infers once one kind of shell is fully accounted for, and says "unknown" rather than guessing when the shell table's counts no longer match the chamber
+
+Item keys: `handsaw` `magnifier` `jammer` `cigarettes` `beer` `phone` `adrenaline` `inverter` `remote`.
+
 ### Troubleshooting
 
 To watch bot decision logs, run this from the game folder:
@@ -174,7 +220,7 @@ flowchart TD
     F -- no --> T
     F -- yes --> G["ask the 7 priority questions"]
     G --> H["act once"]
-    H --> I["idle 2–4 s<br/>simulate human thinking"]
+    H --> I["idle 3–5 s<br/>simulate human thinking"]
     I --> T
 ```
 
@@ -252,6 +298,40 @@ The game renders at `960×540` and stretches to your monitor, so anything drawn 
 
 So spectator mode steps outside: the bot writes the table state into a small json every 0.2 seconds, and a **native window** renders it — vector-crisp text at 1080p/2K/4K. It uses Windows extended window styles to be 100% click-through, never steal focus, and stay out of the taskbar. It hides when you alt-tab away, snaps back to the game's top-right corner when you return, and **`H`** toggles it.
 
+### 05 · Why the bots used to look jerky
+
+Requests are millisecond-fast, but every action in the game has choreography: the crate opens, the item is lifted, the crate closes, the shotgun is raised and racked. With only tens of milliseconds between requests you get "the crate is still closing while the next item is already in hand" or "the gun fires before it is raised".
+
+So every wait lives in one **pacing table** (milliseconds):
+
+| Key | Covers | Default |
+|---|---|---|
+| `action` | thinking pause between items and shots | 3000–5000 |
+| `grab` | one grab / one place (crate animations) | 2000–3200 |
+| `pickup` | pickup to trigger (raise and rack animations) | 2800–3800 |
+| `secondary` | jammer / adrenaline: first step finishing before targeting | 3000–5000 |
+
+Override any of them in `BotTableRuntime.json`:
+
+```json
+"pacing": { "action": [3000, 5000], "grab": [2000, 3200] }
+```
+
+The pickup window is deliberately generous: an earlier build waited 1.75 s and occasionally fired before the shotgun was up, which read as a shot out of nowhere. It also only fires once the game really has `is_holding_shotgun` set.
+
+### 06 · How an external agent plugs in
+
+There is no network port and no debug console. The external agent talks through **two json files**, the same trick as the spectator HUD:
+
+```
+BotTableAgentState.json   game writes → agent reads: what I see, what I may do, my seq
+BotTableAgentAction.json  agent writes → game reads: what to do, echoing the same seq
+```
+
+When the `AGENT` seat has the turn, the driver writes everything a human sitting there would see: own HP and inventory, opponents' HP and item counts, public shell ratio, shells confirmed with a magnifier or phone, and the posterior probability that the next shell is live. Then it waits for an action with a matching `seq` and sends the exact same `PipeData` packets the built-in bots use.
+
+If nobody answers, `timeout_ms` in the observation hands that step back to the built-in policy, so a stalled model never freezes the table. That is also why `play --auto` can finish a match on its own.
+
 ---
 
 ## Files
@@ -259,9 +339,11 @@ So spectator mode steps outside: the bot writes the table state into a small jso
 | File | Role |
 |---|---|
 | `bot_launcher.pyw` | Dark GUI launcher (double-click) |
+| `bot_agent.py` | Command-line agent entry: start, observe, act, restore |
 | `mods/bot_arena.gd` | First hop inside the game: validate config, restore locale, inject rules, switch to the table scene |
 | `mods/bot_driver.gd` | The bot brain: beliefs, persona weights, all nine item protocols, decision state machine |
-| `hud_overlay.py` | High-DPI click-through spectator overlay |
+| `hud_overlay.py` | High-DPI click-through overlay (shared by spectator and agent modes) |
+| `hud_runner.py` | Standalone overlay process for agent mode |
 | `presets_manager.py` | Rule data model, five built-in presets, `presets.json` persistence |
 | `preset_editor.py` | Rule editor dialog |
 | `br_patch_tool.py` | Parse the embedded game package, inspect state, equal-length byte patching and restore |

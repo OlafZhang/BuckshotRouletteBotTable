@@ -7,6 +7,13 @@ __pycache__/
 BotTableRuntime.json
 BotTableHud.json
 BotTableHud.json.tmp
+BotTableAgentState.json
+BotTableAgentAction.json
+BotTableAgentState.json.tmp
+BotTableAgentAction.json.tmp
+
+# agent 命令行入口开桌时记录的会话
+.bot_agent_session.json
 
 # 本机权限诊断记录（一次性排查产物）
 .acl-recovery/
