@@ -971,7 +971,14 @@ class Launcher(tk.Tk):
             self.hud_overlay = None
 
     def _cleanup_hud_files(self) -> None:
-        for fname in (HUD_STATE_NAME, HUD_STATE_NAME + ".tmp"):
+        for fname in (
+            HUD_STATE_NAME,
+            HUD_STATE_NAME + ".tmp",
+            "BotTableAgentState.json",
+            "BotTableAgentState.json.tmp",
+            "BotTableAgentAction.json",
+            "BotTableAgentAction.json.tmp",
+        ):
             for fp in (os.path.join(BASE, fname), os.path.join(self.game, fname) if self.game else ""):
                 if fp and os.path.exists(fp):
                     try:

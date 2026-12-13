@@ -315,12 +315,13 @@ def check_deadlock_warnings(cfg: dict[str, Any]) -> list[str]:
         r = c["round_property_array"][ridx]
         inv_on = any(it["item_id"] == 9 and it["is_ingame"] for it in r["item_properties"])
         seqs = r["shell_load_properties"]
+        no_items_dealt = all(sq["number_of_items"] == 0 for sq in seqs)
         all_zero_live = all(
             sq["number_of_lives"] == 0 and sq["number_of_blanks"] > 0
             for sq in seqs
         )
-        if all_zero_live and not inv_on:
-            warns.append(f"第 {ridx + 1} 回合全部 4 轮均为 0 实弹且未启用逆变器，场上将无人掉血导致无法结束回合。")
+        if all_zero_live and (not inv_on or no_items_dealt):
+            warns.append(f"第 {ridx + 1} 回合全部 4 轮均为 0 实弹且无法获得逆变器，场上将无人掉血导致无法结束回合。")
     return warns
 
 

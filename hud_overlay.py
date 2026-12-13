@@ -316,6 +316,19 @@ class SpectatorHudOverlay(tk.Toplevel):
             live_n = sum(1 for x in seq if str(x) == "live")
             blank_n = sum(1 for x in seq if str(x) == "blank")
             unk_n = len(seq) - live_n - blank_n
+            # Agent 模式下弹序含 '?'，顶部余弹数优先用公开信念里的 remaining_live/remaining_blank，
+            # 避免刚装填时显示误导性的「0 实 0 空 · 6 ?」。
+            rem_live = st.get("remaining_live")
+            rem_blank = st.get("remaining_blank")
+            if (
+                unk_n > 0
+                and rem_live is not None
+                and rem_blank is not None
+                and int(rem_live) >= 0
+                and int(rem_blank) >= 0
+            ):
+                live_n = int(rem_live)
+                blank_n = int(rem_blank)
             self.mag_total_lbl.configure(text=f"弹夹 {len(seq)} 发")
             self.live_cnt_lbl.configure(text=f"{live_n} 实")
             self.blank_cnt_lbl.configure(text=f"{blank_n} 空" + (f" · {unk_n} ?" if unk_n else ""))

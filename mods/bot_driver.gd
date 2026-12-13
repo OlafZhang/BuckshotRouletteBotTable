@@ -87,8 +87,12 @@ var _eject_by := -1              # 最近一颗被打出/退掉的弹归属
 var _eject_pending_socket := -1  # 驱动刚发出的动作座位（等游戏退弹确认，消费一次即清）
 var _eject_pending_kind := ""    # "shot" | "beer"
 var _eject_pending_at := 0
-var _last_steal_iid := 0         # 最近一次肾上腺素偷到的道具 id（用于区分「偷走」与「使用」逆变器）
-var _last_steal_at := 0
+var _eject_pending_seq := 0      # 发起开枪/啤酒时的 agent seq，用于给 last_result 做精准匹配
+var _chamber_flips := 0          # 全局观测到的「当前枪膛这一发」逆变器翻转次数（退弹/装填后归零）
+var _waiting_round_load := false # 新场次刚进入，等待本场第一次真正装弹（屏蔽上一场残余弹夹与磁铁清桌）
+var _prev_loading := false       # 上一帧 MAIN_shotgun_loading_in_progress，用于捕捉装填上升沿
+var _prev_jam_checked := {}      # socket -> 上一帧是否已跳过一次干扰（处于免疫期）
+var _pickup_wait_since := 0      # 0 号位拾枪等待 look_manager.checking 的起始时间（防卡死兜底）
 var _load_seq := 0               # 本场内第几轮装填（1 起，用于把 4 轮装填写清楚）
 var _load_pending_at := 0        # 配比包未到齐时的首次等待时间（超时兜底，避免整局不更新 belief）
 var _last_eject_sig := ""        # 上一发「打出」事件的签名，用来去掉重复记录
@@ -118,6 +122,7 @@ var _prev_round_idx := -99
 var _prev_inverter_total := 0
 var _phone_used_this_shot := false
 var _inverted_this_shot := false
+var _remote_used_this_shot := false
 var _pending_info := {}          # {"seat", "kind": "magnifier"|"phone", "before", "steal", "deadline"}
 var _pending_secondary := {}     # {"seat", "item_id", "target", "grid", "target_item_id", "ready_at", "deadline"}
 var _focus_by_seat := {}         # socket -> 主目标 socket
@@ -206,6 +211,11 @@ func _load_pacing() -> void:
 			hi = lo
 		else:
 			continue
+		# 第三人称放道具在原版 MP_HandManager.Hand_PlaceItem 中有 0.2s 异步落盘延迟，
+		# grab 间隔低于 300ms 会覆盖 hands.active_id 导致桌面生成错误的道具 ID。
+		if String(k) == "grab":
+			lo = maxi(300, lo)
+			hi = maxi(lo, hi)
 		_pacing[String(k)] = [lo, hi]
 		print("[DRV] 节奏覆盖 ", k, " -> ", lo, "-", hi, "ms")
 
@@ -325,6 +335,9 @@ func _apply_table_seats_and_names() -> void:
 		return
 
 	var already_started := int(game_state.get("MAIN_active_round_index")) >= 0
+	var desired_active := int(cfg.get("human_seat", 0))
+	if not _active_seats.has(desired_active) and not _active_seats.is_empty():
+		desired_active = int(_active_seats[0])
 	var keep_ids := {}
 	var name_by_id := {}
 	_name_by_uid.clear()
@@ -343,6 +356,24 @@ func _apply_table_seats_and_names() -> void:
 			keep_ids[uid] = true
 			name_by_id[uid] = label
 			_name_by_uid[uid] = label
+			# 禁用原版 mp_debugging 下裸露的调试热键（8 强用道具、2 伪造偷窃、M 隐名牌）
+			var ii = p.get("item_interaction")
+			if is_instance_valid(ii):
+				ii.set_process_unhandled_input(false)
+			var sm_in = p.get("state_manager")
+			if is_instance_valid(sm_in):
+				sm_in.set_process_unhandled_input(false)
+			# 同步主视角 is_active 到目标座位，避免 --seat != 0 时第一人称画面/私密道具/音频仍绑在 0 号位对手 Bot，
+			# 同时防止移除 0 号位后 intermed_properties 指向已释放对象导致崩溃。
+			if not already_started:
+				var make_active := (s == desired_active)
+				p.set("is_active", make_active)
+				p.set("cpu_enabled", not make_active)
+				if is_instance_valid(sm_in) and sm_in.has_method("SetState"):
+					sm_in.SetState()
+				if make_active:
+					inter.set("intermed_properties", p)
+					inter.set("intermed_description", p.get("description"))
 		else:
 			arr.erase(p)
 			var root_node = p.get("instance_root")
@@ -554,6 +585,19 @@ func _next_alive_socket(from_socket: int, order: String) -> int:
 	return int(alive[next_idx])
 
 
+## 原版干扰器是两态机：is_jammed && !jammer_checked 表示下一回合将被跳过；
+## 跳过一次后 jammer_checked 变 true 而 is_jammed 保持 true（免疫连续干扰），下一圈轮到时会当场解封正常行动。
+func _will_skip_next_turn(p) -> bool:
+	return is_instance_valid(p) and bool(p.get("is_jammed")) and not bool(p.get("jammer_checked"))
+
+
+func _is_jam_immune(p) -> bool:
+	return is_instance_valid(p) and bool(p.get("is_jammed")) and bool(p.get("jammer_checked"))
+
+
+## 自行校验是否存在真正合法可偷的道具（规避原版 GetPropertyInvalidItems 在「肾上腺素 + 失效手锯/干扰器」混合时的漏判死锁）。
+func _has_any_valid_steal(t: int, p) -> bool:
+	return not _pick_any_valid_steal(t, p).is_empty()
 # ---------------------------------------------------------------- Belief
 func _init_beliefs(live: int, blank: int) -> void:
 	_belief.clear()
@@ -573,6 +617,7 @@ func _init_beliefs(live: int, blank: int) -> void:
 func _init_seat_belief(s: int, live: int, blank: int, n: int) -> void:
 	_belief[s] = {"live": live, "blank": blank, "known": {}}
 	_unreliable[s] = false   # 新的一轮重新记账，账目从未污染开始
+	_obs_missed[s] = 0       # 按本轮统计漏看，避免上一轮的 (漏N) 误挂到新一轮
 	# 弹序表：与当前弹夹逐位对齐，逆变器不写值、只记翻转次数
 	var table := []
 	for _i in range(n):
@@ -590,10 +635,10 @@ func _init_seat_belief(s: int, live: int, blank: int, n: int) -> void:
 
 
 ## 这个座位有没有「注意到」一次公开事件。
-## 自己动手的那一下必然看见；别人的动作按 aware 概率——注意力低的 Bot 会漏记，
-## 几手之后各自的 belief 就自然分叉，而不是全场共用一份。
-func _notices(s: int, kind: String, actor: int) -> bool:
-	if s == actor:
+## 自己动手或自己就是被瞄准/中枪的当事人时必然看见；其余旁观者按 aware 概率——
+## 注意力低的 Bot 会漏记，几手之后各自的 belief 就自然分叉，而不是全场共用一份。
+func _notices(s: int, kind: String, actor: int, target: int = -1) -> bool:
+	if s == actor or (target >= 0 and s == target):
 		return true
 	var w := clampf(float(_persona(s).get("aware", 1.0)), 0.0, 1.0)
 	if kind == "invert":
@@ -629,19 +674,33 @@ func _known_src_of(s: int, offset: int) -> String:
 ## 猜错的那一份偏差会留在信念里，直到自己开枪校准、或推断自愈把它清掉。
 func _observe_eject(s: int, ev: Dictionary) -> void:
 	var b := _belief_of(s)
+	var t := _table_of(s)
 	var shell := String(ev.get("shell", ""))
 	var delta := maxi(1, int(ev.get("delta", 1)))
 	var n := int(ev.get("n", 0))
 	var actual := int(ev.get("actual", UNKNOWN))
 	var from_driver := bool(ev.get("from_driver", false))
-	var noticed := _notices(s, "eject", int(ev.get("actor", -1)))
+	var noticed := _notices(s, "eject", int(ev.get("actor", -1)), int(ev.get("target", -1)))
+	# belief 的 live/blank 与弹序表 value 统一采用「装填时的原始属性」坐标系（与 MoreRollers 一致）：
+	# 若本座位观察到第 0 发被逆变器翻过奇数次，实际打出的 shell 取反才是它在装填时的原始属性。
+	var flipped0 := (not t.is_empty()) and (int(t[0]["flipped"]) % 2 == 1)
 
 	if noticed:
 		_obs_noticed[s] = int(_obs_noticed.get(s, 0)) + 1
 		if shell == "live":
-			b["live"] = maxi(0, int(b["live"]) - delta)
+			if flipped0:
+				b["blank"] = maxi(0, int(b["blank"]) - 1)
+				if delta > 1:
+					b["live"] = maxi(0, int(b["live"]) - (delta - 1))
+			else:
+				b["live"] = maxi(0, int(b["live"]) - delta)
 		elif shell == "blank":
-			b["blank"] = maxi(0, int(b["blank"]) - delta)
+			if flipped0:
+				b["live"] = maxi(0, int(b["live"]) - 1)
+				if delta > 1:
+					b["blank"] = maxi(0, int(b["blank"]) - (delta - 1))
+			else:
+				b["blank"] = maxi(0, int(b["blank"]) - delta)
 	else:
 		_obs_missed[s] = int(_obs_missed.get(s, 0)) + 1
 		_obs_missed_at[s] = _now()
@@ -655,11 +714,13 @@ func _observe_eject(s: int, ev: Dictionary) -> void:
 		# 公开信息精确记账，不确定就承认不确定。
 		var src0 := _known_src_of(s, 0)
 		var evidence := src0 == "magnifier" or src0 == "phone"
-		var k0 := _known_at(s, 0)
-		if evidence and k0 == LIVE:
-			b["live"] = maxi(0, int(b["live"]) - 1)
-		elif evidence and k0 == BLANK:
-			b["blank"] = maxi(0, int(b["blank"]) - 1)
+		# t[0]["value"] 本身已是原始属性，不受逆变器翻转影响
+		if evidence and not t.is_empty():
+			var orig0 := int(t[0]["value"])
+			if orig0 == LIVE:
+				b["live"] = maxi(0, int(b["live"]) - 1)
+			elif orig0 == BLANK:
+				b["blank"] = maxi(0, int(b["blank"]) - 1)
 
 	# 弹夹物理上少了一发：所有人都要推进自己的表（这是事实，不是信念）。
 	# 校准必须发生在 shift 之前，否则会拿下一发去和这一发比对，必然不符。
@@ -670,19 +731,12 @@ func _observe_eject(s: int, ev: Dictionary) -> void:
 	_table_infer(s)
 
 
-## 逆变器翻转「当前这一发」，只改这个座位自己表里的翻转计数。
+## 逆变器翻转「当前这一发」：只累加翻转次数，绝不修改 belief 的原始 live/blank 计数。
+## 这样无论首发已知还是未知、无论连续翻一次还是两次，原始计数与弹序表始终保持同一坐标系守恒。
 func _apply_invert_seat(s: int) -> void:
-	var b := _belief_of(s)
-	var k0 := _known_at(s, 0)
 	var t := _table_of(s)
 	if not t.is_empty():
 		t[0]["flipped"] = int(t[0]["flipped"]) + 1
-	if k0 == LIVE:
-		b["live"] = maxi(0, int(b["live"]) - 1)
-		b["blank"] = int(b["blank"]) + 1
-	elif k0 == BLANK:
-		b["blank"] = maxi(0, int(b["blank"]) - 1)
-		b["live"] = int(b["live"]) + 1
 	_table_sync_known(s)
 	_table_infer(s)
 
@@ -738,8 +792,8 @@ func _table_align(s: int, n: int) -> void:
 	_table_sync_known(s)
 
 
-## 剩余实弹全被标出来时，剩下的必然是空包（反之亦然）——弹序表实时更新。
-## 只要有某一发被逆变器翻过，实际属性就与原始值错位，这时不做推断，免得标错。
+## 剩余原始实弹全被标出来时，剩下的原始值必然是空包（反之亦然）——弹序表实时更新。
+## 因 belief 的 live/blank 与表里的 value 统一为「装填时的原始属性」，即使当前弹被逆变器翻过也保持精确守恒。
 func _table_infer(s: int) -> void:
 	# 账目被漏看污染后，整段推断不可信：宁可不知道，也不要产出一个假的「必是空包」。
 	# 自愈也一并跳过——它同样依赖被污染的计数，清了也只是把脏账换个花样。
@@ -762,23 +816,14 @@ func _table_infer(s: int) -> void:
 				known_blank += 1
 			_:
 				unknown += 1
-	var any_flipped := false
-	for it in t:
-		if int(it["flipped"]) % 2 == 1:
-			any_flipped = true
-			break
 	# 自愈：表里已知数超过 belief 计数，说明 belief 被公开动作扣减后已与表脱节。
-	# 只在没有逆变器翻转时做：翻转后表里记的是「原始值」，与 belief 的 live/blank
-	# 语义本来就不一致，这时清空会丢掉「这一发原始是空、被翻成实」的关键信息。
-	if not any_flipped and (known_live > live or known_blank > blank):
+	# 保留 flipped 次数仅清空失真的 value/src，避免丢失已经观察到的逆变器翻转。
+	if known_live > live or known_blank > blank:
 		for x in t:
 			x["value"] = UNKNOWN
 			x["src"] = ""
-			x["flipped"] = 0
 		_table_sync_known(s)
 		print("[DRV] ", _role(s).get("label"), "(s", s, ") 弹序表与 belief 计数矛盾，已清空已知弹位")
-		return
-	if any_flipped:
 		return
 	if unknown <= 0:
 		return
@@ -841,6 +886,17 @@ func _table_next_actual(s: int) -> int:
 	return v
 
 
+## 下一发的「实际」属性（合并 _known_at 的全实/全空兜底与逆变器翻转奇偶性），供所有决策函数统一使用。
+func _actual_at0(s: int) -> int:
+	var k0 := _known_at(s, 0)
+	if k0 == UNKNOWN:
+		return UNKNOWN
+	var t := _table_of(s)
+	if not t.is_empty() and int(t[0]["flipped"]) % 2 == 1:
+		return BLANK if k0 == LIVE else LIVE
+	return k0
+
+
 func _src_label(src: String) -> String:
 	match src:
 		"magnifier":
@@ -882,14 +938,11 @@ func _known_at(s: int, offset: int) -> int:
 
 
 func _p_live_for(s: int) -> float:
-	var k0 := _known_at(s, 0)
-	# 下一发的「实际」属性 = 原始值 + 逆变器翻转次数（与 _table_next_actual 同一语义）。
-	# 不看翻转的话，被翻过的那一发会出现 next_shell=空包 而 p_live_next=1.0 的自相矛盾。
-	if k0 != UNKNOWN:
-		var t0 := _table_of(s)
-		if not t0.is_empty() and int(t0[0]["flipped"]) % 2 == 1:
-			k0 = BLANK if k0 == LIVE else LIVE
-		return 1.0 if k0 == LIVE else 0.0
+	var actual0 := _actual_at0(s)
+	if actual0 != UNKNOWN:
+		return 1.0 if actual0 == LIVE else 0.0
+	var t0 := _table_of(s)
+	var flipped0 := (not t0.is_empty()) and (int(t0[0]["flipped"]) % 2 == 1)
 	var b := _belief_of(s)
 	var live := int(b["live"])
 	var blank := int(b["blank"])
@@ -913,6 +966,9 @@ func _p_live_for(s: int) -> float:
 		p = clampf(float(live) / float(total), 0.0, 1.0)
 	else:
 		p = clampf(float(rem_live) / float(rem_total), 0.0, 1.0)
+	# 当前枪膛这一发即使未知，被逆变器翻过奇数次后实弹概率也要取反 (1 - p)
+	if flipped0:
+		p = clampf(1.0 - p, 0.0, 1.0)
 	# 账目被漏看污染过：这份比例只能当参考，不许输出 0/1 这种「确定」结论。
 	# 往 0.5 收 35%，让它保留一点「我也拿不准」的余地。
 	if bool(_unreliable.get(s, false)):
@@ -923,14 +979,24 @@ func _p_live_for(s: int) -> float:
 func _on_round_changed(new_round: int) -> void:
 	_prev_round_idx = new_round
 	_sync_nametags()
+	_init_beliefs(0, 0)
+	_round_loaded = {"live": 0, "blank": 0}
+	_ejected_live = 0
+	_ejected_blank = 0
+	_chamber_flips = 0
+	_waiting_round_load = true
+	_prev_loading = false
 	_hurt_by.clear()
 	_focus_by_seat.clear()
 	_focus_tick.clear()
 	_prev_hp.clear()
+	_prev_jammed.clear()
+	_prev_jam_checked.clear()
 	_pending_info.clear()
 	_pending_secondary.clear()
 	_phone_used_this_shot = false
 	_inverted_this_shot = false
+	_remote_used_this_shot = false
 	_prev_len = -1
 	_prev_seq0 = ""
 	_load_seq = 0
@@ -938,8 +1004,12 @@ func _on_round_changed(new_round: int) -> void:
 	_eject_pending_socket = -1
 	_eject_pending_kind = ""
 	_eject_pending_at = 0
-	_last_steal_iid = 0
-	_last_steal_at = 0
+	_eject_pending_seq = 0
+	_last_eject_sig = ""
+	_last_eject_at = 0
+	_pickup_wait_since = 0
+	_agent_last_result = {}
+	_agent_just_died = false
 	_agent_turn_key = ""
 	_agent_deadline = 0
 	_agent_state_last = ""
@@ -950,13 +1020,10 @@ func _on_round_changed(new_round: int) -> void:
 
 
 func _on_inverter_observed() -> void:
-	# 全局逆变器计数下降也可能来自「肾上腺素偷走逆变器」：道具只是换了持有者，
-	# 并没有翻转当前这一发。偷取后 4 秒内不计为使用。
-	# （人类玩家走原版 UI 偷取时驱动看不到动作，这一层只能排除 Bot 自己的偷取。）
-	if _last_steal_iid == ITEM_INVERTER and _now() - _last_steal_at < 4000:
-		print("[DRV] 逆变器计数下降来自肾上腺素偷取，跳过翻转")
-		return
+	# 原版肾上腺素偷走逆变器会当场发动 ChangeGameStateWithItem(9) 翻转枪膛内子弹并销毁实例，
+	# 因此任何正常对局期间的逆变器计数下降都是真正的翻转（跨场次清桌由 _waiting_round_load 屏蔽）。
 	_inverted_this_shot = true
+	_chamber_flips += 1
 	# 逆变器不是「驱动替所有人记一笔」，而是各自看到、各自翻各自的表。
 	# 使用者必然知道（自己扣的），旁观者按 aware 概率——走神的人会以为那一发没被翻过。
 	var ev := {"kind": "invert", "actor": int(game_state.get("MAIN_active_current_turn_socket"))}
@@ -987,16 +1054,44 @@ func _track() -> void:
 			_log_event("第 %d 场结束：无人存活" % rn)
 	_prev_winning = round_over
 
-	# 观测全局逆变器消耗（含被肾上腺素偷走的逆变器）
+	var grabbing := bool(game_state.get("MAIN_item_grabbing_in_progress"))
+	var loading := bool(game_state.get("MAIN_shotgun_loading_in_progress"))
+	var winning := bool(game_state.get("MAIN_running_win_routine"))
+
 	var global_counts = game_state.get("global_item_count_on_table_by_id")
+	var cur_inv := -1
 	if global_counts is Array and ITEM_INVERTER < global_counts.size():
-		var cur_inv := int(global_counts[ITEM_INVERTER])
-		var grabbing := bool(game_state.get("MAIN_item_grabbing_in_progress"))
-		var loading := bool(game_state.get("MAIN_shotgun_loading_in_progress"))
-		var winning := bool(game_state.get("MAIN_running_win_routine"))
+		cur_inv = int(global_counts[ITEM_INVERTER])
+
+	# 跨场次残留保护：原版进入新场次后直到首轮 MainRoutine_LoadShotgun() 之前，
+	# MAIN_active_sequence_dict 仍保留上一场残余弹夹，且 ClearUserInventories 会清零桌面道具计数。
+	# 在真正进入本场装填前，只同步逆变器基线计数，绝不把残余弹夹当成新装填或触发幽灵逆变器。
+	if _waiting_round_load:
+		if cur_inv >= 0:
+			_prev_inverter_total = cur_inv
+		var cur_turn_p = _seat_by_socket(int(game_state.get("MAIN_active_current_turn_socket")))
+		var already_playing := (not winning) and (not grabbing) and is_instance_valid(cur_turn_p) and bool(cur_turn_p.get("has_turn"))
+		if loading or already_playing:
+			_waiting_round_load = false
+			_prev_len = -1
+			_prev_seq0 = ""
+		else:
+			_prev_loading = loading
+			return
+
+	# 观测全局逆变器消耗（含肾上腺素当场偷取发动的逆变器）
+	if cur_inv >= 0:
 		if cur_inv < _prev_inverter_total and _prev_len > 0 and not grabbing and not loading and not winning:
-			_on_inverter_observed()
+			for _k in range(_prev_inverter_total - cur_inv):
+				_on_inverter_observed()
 		_prev_inverter_total = cur_inv
+
+	# 捕捉装填阶段上升沿：即使本轮未打空就重装（n <= _prev_len），也能可靠识别为新装填而非退弹
+	var loading_started := loading and not _prev_loading
+	_prev_loading = loading
+	if loading_started:
+		_prev_len = -1
+		_prev_seq0 = ""
 
 	var dict = game_state.get("MAIN_active_sequence_dict")
 	if not (dict is Dictionary):
@@ -1048,6 +1143,7 @@ func _track() -> void:
 		_round_loaded = {"live": live, "blank": blank}
 		_ejected_live = 0
 		_ejected_blank = 0
+		_chamber_flips = 0
 		_load_seq += 1
 		_log_event(
 			"第 %d 场 · 第 %d 轮装填：%d 实 %d 空" % [
@@ -1056,34 +1152,38 @@ func _track() -> void:
 		)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
+		_remote_used_this_shot = false
 		_pending_info.clear()
 		_prev_len = n
 		return
 
 	# 打掉或啤酒退掉了一发：使用同时覆盖开枪与啤酒的公开字段 MAIN_shell_to_eject
 	if n < _prev_len:
-		# 首选「上一帧的弹夹首发」：它与这次 n 的减少是同一发，不会读到残留。
-		# 只有在上一帧没记到首发时，才退回轮询那两个可能滞后的字段。
+		# 首选「上一帧的弹夹首发」：原版逆变器直接修改 sequence_in_shotgun[0]，因此它是含翻转的权威实时值，
+		# 绝不能被初始装填配比上限推翻。仅在上一帧未记到首发而回退到滞后字段时，才按原始弹种做配比兜底。
 		var shell := seq0_prev
+		var from_fallback := false
 		if shell != "live" and shell != "blank":
+			from_fallback = true
 			shell = String(game_state.get("MAIN_shell_to_eject"))
 			if shell != "live" and shell != "blank":
 				shell = String(game_state.get("MAIN_shooter_shell"))
-		# 最后一道硬约束：一轮装填的实弹/空包总数是公开且固定的。
-		# 如果这次读到的弹种会让本轮某一类超过装填量，那一定是读到了上一发的残留值，
-		# 按另一类处理——配比是铁的，字段会骗人。
+		var flipped_global := (_chamber_flips % 2) == 1
 		var loaded_total := int(_round_loaded.get("live", 0)) + int(_round_loaded.get("blank", 0))
-		if loaded_total > 0 and (shell == "live" or shell == "blank"):
-			if shell == "live" and int(_ejected_live) >= int(_round_loaded.get("live", 0)):
-				print("[DRV] 实弹数已到装填上限，这一发按空包处理（读到的是残留值）")
-				shell = "blank"
-			elif shell == "blank" and int(_ejected_blank) >= int(_round_loaded.get("blank", 0)):
-				print("[DRV] 空包数已到装填上限，这一发按实弹处理（读到的是残留值）")
-				shell = "live"
-		if shell == "live":
-			_ejected_live += 1
-		elif shell == "blank":
-			_ejected_blank += 1
+		if from_fallback and loaded_total > 0 and (shell == "live" or shell == "blank"):
+			var orig_chk := ("blank" if shell == "live" else "live") if flipped_global else shell
+			if orig_chk == "live" and int(_ejected_live) >= int(_round_loaded.get("live", 0)):
+				print("[DRV] 原始实弹数已到装填上限，回退字段按翻转前空包修正（读到的是残留值）")
+				shell = "live" if flipped_global else "blank"
+			elif orig_chk == "blank" and int(_ejected_blank) >= int(_round_loaded.get("blank", 0)):
+				print("[DRV] 原始空包数已到装填上限，回退字段按翻转前实弹修正（读到的是残留值）")
+				shell = "blank" if flipped_global else "live"
+		if shell == "live" or shell == "blank":
+			var orig_ejected := ("blank" if shell == "live" else "live") if flipped_global else shell
+			if orig_ejected == "live":
+				_ejected_live += 1
+			else:
+				_ejected_blank += 1
 		# 开枪/退弹的人就是当前回合的人。人类玩家走原版 UI 发包，驱动拦不到请求包，
 		# 只盯 _shot_socket 的话人类打出的每一发都会被记成「有人」。
 		var actor_socket := int(game_state.get("MAIN_active_current_turn_socket"))
@@ -1093,10 +1193,12 @@ func _track() -> void:
 		# 慢动画/掉帧时 2 秒窗口会漏判，而动作本身只应该消费一次。
 		var from_driver := _eject_pending_socket == actor_socket and _eject_pending_kind != "" and _now() - _eject_pending_at < 8000
 		var pending_kind := _eject_pending_kind
+		var pending_seq := _eject_pending_seq
 		if from_driver:
 			_eject_pending_socket = -1
 			_eject_pending_kind = ""
 			_eject_pending_at = 0
+			_eject_pending_seq = 0
 		if shell == "live" or shell == "blank":
 			var shell_cn := "实弹" if shell == "live" else "空包"
 			var actor := "有人"
@@ -1129,6 +1231,7 @@ func _track() -> void:
 					"shell": shell,
 					"shell_cn": shell_cn,
 					"source": src_of_eject,
+					"action_seq": pending_seq if from_driver else _agent_seq,
 				}
 		var delta_n := _prev_len - n
 		var actual := LIVE if shell == "live" else (BLANK if shell == "blank" else UNKNOWN)
@@ -1136,6 +1239,18 @@ func _track() -> void:
 		_eject_by = actor_socket
 		# 只有驱动自己发起的那一枪才知道打的是谁；人类打的枪目标未知，留 -1 交给伤害归属兜底
 		_eject_target = _shot_target if from_driver else -1
+		# 人类打出的实弹在 RemoveFirstShellFromSequence 前已扣减受害者血量，顺手识别中枪当事人
+		var obs_target := _eject_target
+		if obs_target < 0 and shell == "live":
+			var hit_arr = handler.get("instance_property_array")
+			if hit_arr is Array:
+				for hq in hit_arr:
+					if is_instance_valid(hq):
+						var hs := int(hq.socket_number)
+						var hhp := int(hq.health_current)
+						if hhp <= 20 and _prev_hp.has(hs) and hhp < int(_prev_hp[hs]):
+							obs_target = hs
+							break
 		_eject_at = _now()
 		# 这一发交给每个座位自己「看」：看清了就精确扣自己那份配比，
 		# 走神了只能按自己的后验猜——于是不同座位从这里开始各记各的账。
@@ -1148,11 +1263,14 @@ func _track() -> void:
 			"actual": actual,
 			"from_driver": from_driver,
 			"actor": actor_socket,
+			"target": obs_target,
 		}
 		for s in _active_seats:
 			_observe_seat(int(s), eject_ev)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
+		_remote_used_this_shot = false
+		_chamber_flips = 0
 		_pending_info.clear()
 		_prev_len = n
 
@@ -1166,15 +1284,28 @@ func _track() -> void:
 			var kind := String(_pending_info.get("kind", ""))
 			var from_steal := bool(_pending_info.get("steal", false))
 			var seat = _seat_by_socket(s)
-			var consumed := from_steal
-			if not consumed and is_instance_valid(seat):
-				var iid := ITEM_MAGNIFIER if kind == "magnifier" else ITEM_PHONE
+			var iid := ITEM_MAGNIFIER if kind == "magnifier" else ITEM_PHONE
+			var consumed := false
+			if from_steal:
+				var ts := int(_pending_info.get("target_seat", -1))
+				var tg := int(_pending_info.get("target_grid", -1))
+				# 仅当目标格子里的道具确实被原版移除消费时才读取侦察结果，防止偷窃包被拒时白嫖
+				if ts >= 0 and tg >= 0:
+					consumed = not _is_valid_main_slot(ts, tg, iid)
+				else:
+					consumed = true
+			elif is_instance_valid(seat):
 				if _count(seat, iid) < int(_pending_info.get("before", 0)):
 					consumed = true
 			if consumed:
 				if kind == "magnifier" and n > 0:
 					var val := LIVE if String(seq[0]) == "live" else BLANK
-					_table_set(s, 0, val, "magnifier")
+					# 放大镜看到的是当前实际弹种；若该发之前已被本座位记过奇数次翻转，
+					# 存入弹序表（原始值坐标系）时需取反还原，避免 _table_next_actual 再次翻转。
+					var ts_tbl := _table_of(s)
+					var flipped0 := (not ts_tbl.is_empty()) and (int(ts_tbl[0]["flipped"]) % 2 == 1)
+					var orig_val := (BLANK if val == LIVE else LIVE) if flipped0 else val
+					_table_set(s, 0, orig_val, "magnifier")
 					_table_infer(s)
 					print("[DRV] ", _role(s).get("label"), "(s", s, ") 放大镜确认当前弹=", "实弹" if val == LIVE else "空包")
 					_note("%s 放大镜确认：当前是%s" % [_role(s).get("label"), "实弹" if val == LIVE else "空包"])
@@ -1184,10 +1315,16 @@ func _track() -> void:
 					var offset := v_idx - 1
 					if offset >= 0 and offset < n and (v_shell == "live" or v_shell == "blank"):
 						var val := LIVE if v_shell == "live" else BLANK
-						_table_set(s, offset, val, "phone")
+						var ts_tbl := _table_of(s)
+						var flipped_off := (offset < ts_tbl.size()) and (int(ts_tbl[offset]["flipped"]) % 2 == 1)
+						var orig_val := (BLANK if val == LIVE else LIVE) if flipped_off else val
+						_table_set(s, offset, orig_val, "phone")
 						_table_infer(s)
 						print("[DRV] ", _role(s).get("label"), "(s", s, ") 电话得知第 ", v_idx, " 发=", "实弹" if val == LIVE else "空包")
 						_note("%s 电话得知：第 %d 发是%s" % [_role(s).get("label"), v_idx, "实弹" if val == LIVE else "空包"])
+					else:
+						print("[DRV] ", _role(s).get("label"), "(s", s, ") 电话未获知信息（剩余不足 3 发）")
+						_note("%s 一次性电话：真不幸，剩余不足 3 发，未获知弹序" % _role(s).get("label"))
 				_pending_info.clear()
 
 
@@ -1227,12 +1364,16 @@ func _track_hp() -> void:
 				m[shooter] = int(m.get(shooter, 0)) + (prev - hp)
 		_prev_hp[s] = hp
 		var jammed := bool(p.get("is_jammed"))
+		var jam_checked := bool(p.get("jammer_checked"))
 		if _prev_jammed.has(s) and bool(_prev_jammed[s]) != jammed:
 			_log_event("%s %s" % [
 				String(_role(s).get("label", "?")),
 				"被干扰，下个回合跳过" if jammed else "干扰解除",
 			])
+		elif jammed and _prev_jam_checked.has(s) and (not bool(_prev_jam_checked[s])) and jam_checked:
+			_log_event("%s 被干扰跳过本回合（下轮恢复行动）" % String(_role(s).get("label", "?")))
 		_prev_jammed[s] = jammed
+		_prev_jam_checked[s] = jam_checked
 
 
 # ---------------------------------------------------------------- 主循环
@@ -1245,11 +1386,11 @@ func _process(delta: float) -> void:
 		set_process(false)
 		return
 	_track()
-	# 整局打完时给外部一张「结束」票据，否则 wait 只能干等到超时
+	_track_hp()
+	# 整局打完时给外部一张「结束」票据，否则 wait 只能干等到超时（放在 _track_hp 之后以便带上最后一枪伤害）
 	if _agent_enabled and not _agent_game_over_sent and _agent_game_over():
 		_agent_game_over_sent = true
 		_agent_emit_game_over()
-	_track_hp()
 	_sync_outro_names()
 	_drive_grabbing()
 	_drive_secondary()
@@ -1288,6 +1429,11 @@ func _drive_grabbing() -> void:
 	var arr = handler.get("instance_property_array")
 	if not (arr is Array):
 		return
+	var anyone_holding := false
+	for q in arr:
+		if is_instance_valid(q) and bool(q.get("is_grabbing_items")) and bool(q.get("is_holding_item_to_place")):
+			anyone_holding = true
+			break
 	var need_finish_check := false
 	for p in arr:
 		if not is_instance_valid(p):
@@ -1305,34 +1451,58 @@ func _drive_grabbing() -> void:
 			continue
 		if now < int(_seat_gate.get(s, 0)):
 			continue
+		var is_act := bool(p.get("is_active"))
+		var im = p.get("item_manager")
 		if bool(p.get("is_holding_item_to_place")):
 			var gi := _first_empty_grid(p)
 			if gi >= 0:
-				packets.PipeData({
-					"packet category": "MP_PacketVerification",
-					"packet alias": "place item request",
-					"sent_from": "client",
-					"packet_id": 19,
-					"sent_from_socket": s,
-					"local_grid_index": gi,
-				})
+				if is_act and is_instance_valid(im) and im.has_method("PlaceItemRequest"):
+					var cols = im.get("intbranch_grid_colliders")
+					if cols is Array and gi < cols.size() and is_instance_valid(cols[gi]) and not bool(cols[gi].get("interactionAllowed")):
+						continue
+					im.PlaceItemRequest(gi)
+				else:
+					packets.PipeData({
+						"packet category": "MP_PacketVerification",
+						"packet alias": "place item request",
+						"sent_from": "client",
+						"packet_id": 19,
+						"sent_from_socket": s,
+						"local_grid_index": gi,
+					})
 			else:
+				if is_instance_valid(im) and im.has_method("EndItemGrabbingDefault"):
+					im.EndItemGrabbingDefault()
+				else:
+					p.set("is_grabbing_items", false)
 				p.set("is_holding_item_to_place", false)
-				p.set("is_grabbing_items", false)
 				need_finish_check = true
 			_seat_gate[s] = now + _pace_ms("grab")
 		else:
 			if _first_empty_grid(p) < 0 or game_state.GetItemToGrab(p, false) == null:
-				need_finish_check = true
+				# 仅当全桌无人持物待放时，才合法收尾自己的抓取并触发全员完成检查；
+				# 否则等持物者放下后由原版 sockets_ending_item_grabbing 同步收箱，避免提前装弹或残留 is_grabbing_items=true 卡死。
+				if not anyone_holding:
+					if is_instance_valid(im) and im.has_method("EndItemGrabbingAfterNonEligible"):
+						im.EndItemGrabbingAfterNonEligible()
+					else:
+						p.set("is_grabbing_items", false)
+					need_finish_check = true
 				_seat_gate[s] = now + _pace_ms("grab")
 				continue
-			packets.PipeData({
-				"packet category": "MP_PacketVerification",
-				"packet alias": "grab item request",
-				"sent_from": "client",
-				"packet_id": 17,
-				"sent_from_socket": s,
-			})
+			if is_act and is_instance_valid(im) and im.has_method("GrabItemRequest"):
+				var intake = im.get("intbranch_intake")
+				if is_instance_valid(intake) and not bool(intake.get("interactionAllowed")):
+					continue
+				im.GrabItemRequest()
+			else:
+				packets.PipeData({
+					"packet category": "MP_PacketVerification",
+					"packet alias": "grab item request",
+					"sent_from": "client",
+					"packet_id": 17,
+					"sent_from_socket": s,
+				})
 			_seat_gate[s] = now + _pace_ms("grab")
 	if need_finish_check and bool(game_state.get("MAIN_item_grabbing_in_progress")):
 		game_state.CheckIfItemGrabbingFinishedForAllUsers()
@@ -1365,6 +1535,7 @@ func _use_item(s: int, item_id: int, what: String) -> bool:
 		_eject_pending_socket = s
 		_eject_pending_kind = "beer"
 		_eject_pending_at = beer_now
+		_eject_pending_seq = _agent_seq if s == _agent_seat else 0
 	if item_id != ITEM_JAMMER and item_id != ITEM_ADRENALINE:
 		_note("%s 使用%s" % [_role(s).get("label"), what])
 	return true
@@ -1413,21 +1584,22 @@ func _drive_shotgun() -> void:
 	var hp := int(p.health_current)
 	var max_hp := _max_hp_of(p)
 	var plive := _p_live_for(t)
-	var known0 := _known_at(t, 0)
+	# 决策统一基于「当前实际弹种」（已计入逆变器翻转），避免被翻转后的已知弹误判锯枪/自伤
+	var actual0 := _actual_at0(t)
 	var focus := _update_focus(t, now)
 
 	# 主视角交给外部 agent 时，这里不再自己拍板，改为等外部指令（超时回退内置策略）
 	if String(_role(t).get("role")) == "agent":
-		_drive_agent_turn(t, p, now, plive, known0, focus, shells_left)
+		_drive_agent_turn(t, p, now, plive, actual0, focus, shells_left)
 		return
 
-	_bot_turn(t, p, persona, plive, known0, focus, hp, max_hp, shells_left, now)
+	_bot_turn(t, p, persona, plive, actual0, focus, hp, max_hp, shells_left, now)
 
 
 ## 内置策略：七个问题依次问，任何一个是就立刻出手，否则拾枪。
-func _bot_turn(t: int, p, persona: Dictionary, plive: float, known0: int, focus: int, hp: int, max_hp: int, shells_left: int, now: int) -> void:
+func _bot_turn(t: int, p, persona: Dictionary, plive: float, actual0: int, focus: int, hp: int, max_hp: int, shells_left: int, now: int) -> void:
 	if bool(p.get("is_holding_shotgun")):
-		_strike(t, p, persona, plive, known0, focus)
+		_strike(t, p, persona, plive, actual0, focus)
 		return
 
 	# 1. 自保回血（香烟）
@@ -1436,32 +1608,32 @@ func _bot_turn(t: int, p, persona: Dictionary, plive: float, known0: int, focus:
 		return
 
 	# 2. 信息侦察（放大镜 / 一次性电话）
-	if _try_scout(t, p, persona, plive, known0, shells_left):
+	if _try_scout(t, p, persona, plive, actual0, shells_left):
 		_action_gate = now + _pace_ms("action")
 		return
 
 	# 3. 逆变器（化确定空包为必中实弹）
-	if _try_inverter(t, p, persona, plive, known0, shells_left, focus):
+	if _try_inverter(t, p, persona, plive, actual0, shells_left, focus):
 		_action_gate = now + _pace_ms("action")
 		return
 
 	# 4. 啤酒（未知高风险时安全退弹压缩未知空间）
-	if _try_beer(t, p, persona, plive, known0, shells_left):
+	if _try_beer(t, p, persona, plive, actual0, shells_left):
 		_action_gate = now + _pace_ms("action")
 		return
 
 	# 5. 干扰器 / 遥控器 / 肾上腺素（控制与资源掠夺）
-	if _try_disrupt(t, p, persona, plive, known0, hp, max_hp, shells_left, focus):
+	if _try_disrupt(t, p, persona, plive, actual0, hp, max_hp, shells_left, focus):
 		_action_gate = now + _pace_ms("action")
 		return
 
 	# 6. 手锯（确定或大概率实弹时加伤）
-	if _try_handsaw(t, p, persona, plive, known0, focus):
+	if _try_handsaw(t, p, persona, plive, actual0, focus):
 		_action_gate = now + _pace_ms("action")
 		return
 
 	# 7. 拾枪与开枪
-	_strike(t, p, persona, plive, known0, focus)
+	_strike(t, p, persona, plive, actual0, focus)
 
 
 # ---------------------------------------------------------------- 外部 agent 接管
@@ -1483,15 +1655,34 @@ const AGENT_ITEM_IDS := {
 }
 
 
-## 轮到外部 agent 的座位：先收动作，再维持观察；超时就交回内置策略，绝不卡桌。
-func _drive_agent_turn(t: int, p, now: int, plive: float, known0: int, focus: int, shells_left: int) -> void:
-	if _agent_consume_action(t, p, now):
+## 0 号位（is_active）拾枪后需等 PickupShotgun_FirstPerson 的 1.55s 协程开启 look_manager.checking，
+## 避免 fast 档抢跑导致协程醒来反写镜头和残留瞄准 UI（超过 4 秒则放行防卡死）。
+func _is_first_person_shoot_ready(p, now: int) -> bool:
+	if not bool(p.get("is_active")) or not bool(p.get("is_holding_shotgun")):
+		_pickup_wait_since = 0
+		return true
+	var lm = p.get("look_manager")
+	if is_instance_valid(lm) and bool(lm.get("checking")):
+		_pickup_wait_since = 0
+		return true
+	if _pickup_wait_since == 0:
+		_pickup_wait_since = now
+	return (now - _pickup_wait_since) >= 4000
+
+
+## 轮到外部 agent 的座位：先校验局面指纹递增 seq，再收动作或维持观察；超时就交回内置策略，绝不卡桌。
+func _drive_agent_turn(t: int, p, now: int, plive: float, actual0: int, focus: int, shells_left: int) -> void:
+	# 主视角刚拾枪还在播 1.55s 举枪动画时，先推观察（ready_in_ms > 0）并等待瞄准界面就绪
+	if not _is_first_person_shoot_ready(p, now):
+		_agent_publish(t, p, plive, _known_at(t, 0), focus, shells_left, now)
 		return
+
 	if not _agent_plan.is_empty():
 		_agent_run_plan_step(t, p, now)
 		return
 
-	var key := _agent_turn_key_of(t, p, known0, shells_left)
+	# 必须在 _agent_consume_action 之前刷新 seq：防止空包打自己或切回合首帧误消费上一手旧动作
+	var key := _agent_turn_key_of(t, p, actual0, shells_left)
 	if key != _agent_turn_key:
 		_agent_turn_key = key
 		_agent_seq += 1
@@ -1499,27 +1690,34 @@ func _drive_agent_turn(t: int, p, now: int, plive: float, known0: int, focus: in
 		_agent_state_last = ""
 		print("[DRV] agent 第 ", _agent_seq, " 手：已写出观察，等待外部决策")
 
+	if _agent_consume_action(t, p, now):
+		return
+
 	if now > _agent_deadline:
 		print("[DRV] agent 超时未动作，回退内置策略")
 		_agent_deadline = now + _agent_timeout_ms
 		_agent_turn_key = ""
 		_bot_turn(
-			t, p, _persona(t), plive, known0, focus, int(p.health_current),
+			t, p, _persona(t), plive, actual0, focus, int(p.health_current),
 			_max_hp_of(p), shells_left, now
 		)
 		return
 
-	_agent_publish(t, p, plive, known0, focus, shells_left, now)
+	_agent_publish(t, p, plive, _known_at(t, 0), focus, shells_left, now)
 
 
-func _agent_turn_key_of(t: int, p, known0: int, shells_left: int) -> String:
-	return "%d|%d|%d|%d|%d|%d" % [
+func _agent_turn_key_of(t: int, p, actual0: int, shells_left: int) -> String:
+	var tbl := _table_of(t)
+	var flip0 := int(tbl[0]["flipped"]) % 2 if not tbl.is_empty() else 0
+	return "%d|%d|%d|%d|%d|%d|%d|%d" % [
 		int(game_state.get("MAIN_active_round_index")),
 		shells_left,
 		int(p.health_current),
 		_inventory_used_count(p),
 		1 if bool(p.get("is_holding_shotgun")) else 0,
-		known0,
+		actual0,
+		flip0,
+		1 if bool(game_state.get("MAIN_barrel_sawed_off")) else 0,
 	]
 
 
@@ -1560,16 +1758,11 @@ func _agent_apply_action(action: String, t: int, p, d: Dictionary, now: int) -> 
 		"pickup":
 			if bool(p.get("is_holding_shotgun")):
 				return {"ok": false, "error": "已经拿着枪了"}
-			packets.PipeData({
-				"packet category": "MP_PacketVerification",
-				"packet alias": "pickup shotgun request",
-				"sent_from": "client",
-				"packet_id": 10,
-				"sent_from_socket": t,
-			})
+			_send_pickup_shotgun(t, p)
+			_pickup_wait_since = now
 			print("[DRV] ", _role(t).get("label"), "(s", t, ") 拾枪")
 			_note("%s 拾枪瞄准" % _role(t).get("label"))
-			_action_gate = now + _pace_ms("pickup")
+			_action_gate = now + maxi(_pace_ms("pickup"), 1700 if bool(p.get("is_active")) else 0)
 			_agent_turn_key = ""
 			return {"ok": true, "note": "已拾枪，稍后可以 shoot"}
 
@@ -1580,14 +1773,7 @@ func _agent_apply_action(action: String, t: int, p, d: Dictionary, now: int) -> 
 			var tp = _seat_by_socket(target)
 			if not is_instance_valid(tp) or int(tp.health_current) <= 0:
 				return {"ok": false, "error": "目标 %d 不在桌上或已倒下" % target}
-			packets.PipeData({
-				"packet category": "MP_PacketVerification",
-				"packet alias": "shoot user request",
-				"sent_from": "client",
-				"packet_id": 12,
-				"sent_from_socket": t,
-				"socket_to_shoot": target,
-			})
+			_send_shoot_user(t, p, target)
 			_shot_kind = "shot"
 			_shot_socket = t
 			_shot_target = target
@@ -1595,6 +1781,7 @@ func _agent_apply_action(action: String, t: int, p, d: Dictionary, now: int) -> 
 			_eject_pending_socket = t
 			_eject_pending_kind = "shot"
 			_eject_pending_at = now
+			_eject_pending_seq = _agent_seq
 			var b := _belief_of(t)
 			print(
 				"[DRV] ", _role(t).get("label"), "(s", t, ") 开枪 -> ",
@@ -1610,6 +1797,8 @@ func _agent_apply_action(action: String, t: int, p, d: Dictionary, now: int) -> 
 			return {"ok": true, "note": "已开枪"}
 
 		"use":
+			if bool(p.get("is_holding_shotgun")):
+				return {"ok": false, "error": "已经持枪，不能再使用道具，请直接 shoot"}
 			var item_name := String(d.get("item", ""))
 			var item_id := _agent_item_id(item_name)
 			if item_id <= 0:
@@ -1620,6 +1809,8 @@ func _agent_apply_action(action: String, t: int, p, d: Dictionary, now: int) -> 
 
 		"pass":
 			_action_gate = now + 1500
+			# 强制刷新 seq，确保下一次 wait 能立刻重新拿到观察，不会因 seq 未变而死锁
+			_agent_turn_key = ""
 			return {"ok": true, "note": "pass：这一手不动"}
 
 		"plan":
@@ -1669,6 +1860,7 @@ func _agent_run_plan_step(t: int, p, now: int) -> void:
 			String(result.get("error", "")),
 		])
 		_agent_plan.clear()
+		_agent_turn_key = ""
 		_action_gate = now + 1200
 
 
@@ -1689,7 +1881,17 @@ func _agent_step_text(step: Dictionary) -> String:
 
 func _agent_use_item(t: int, p, item_id: int, d: Dictionary, now: int) -> Dictionary:
 	var label := _item_name(item_id)
-	if item_id == ITEM_MAGNIFIER:
+	if item_id == ITEM_HANDSAW:
+		if bool(game_state.get("MAIN_barrel_sawed_off")):
+			return {"ok": false, "error": "枪管已经锯过了，不能重复使用手锯"}
+		if not _use_item(t, item_id, label):
+			return {"ok": false, "error": "手锯使用失败"}
+	elif item_id == ITEM_REMOTE:
+		if _alive_sockets().size() < 3:
+			return {"ok": false, "error": "存活不足 3 人，遥控器无效"}
+		if not _use_item(t, item_id, label):
+			return {"ok": false, "error": "遥控器使用失败"}
+	elif item_id == ITEM_MAGNIFIER:
 		var before := _count(p, ITEM_MAGNIFIER)
 		if not _use_item(t, item_id, label):
 			return {"ok": false, "error": "放大镜使用失败"}
@@ -1707,9 +1909,13 @@ func _agent_use_item(t: int, p, item_id: int, d: Dictionary, now: int) -> Dictio
 			"deadline": now + 8000,
 		}
 	elif item_id == ITEM_JAMMER:
+		if not game_state.CheckIfJammerHasEligibleTargets(p):
+			return {"ok": false, "error": "没有可干扰的目标"}
 		var target := int(d.get("target", -1))
 		if target < 0:
 			target = _pick_jam_target(t, int(_focus_by_seat.get(t, -1)))
+		if target == t:
+			return {"ok": false, "error": "不能对自己使用干扰器"}
 		var tp = _seat_by_socket(target)
 		if target < 0 or not is_instance_valid(tp) or int(tp.health_current) <= 0 or bool(tp.get("is_jammed")):
 			return {"ok": false, "error": "没有可干扰的目标"}
@@ -1718,8 +1924,13 @@ func _agent_use_item(t: int, p, item_id: int, d: Dictionary, now: int) -> Dictio
 		# 第二步（点目标）等动画播完再发，和内置策略同一套节奏
 		_queue_secondary(t, ITEM_JAMMER, target, 0, 0, _pace_ms("secondary"))
 	elif item_id == ITEM_ADRENALINE:
+		var want_socket := int(d.get("target", -1))
+		if want_socket == t:
+			return {"ok": false, "error": "不能用肾上腺素偷自己的道具"}
 		var steal := _agent_pick_adrenaline_target(t, p, d)
 		if steal.is_empty():
+			if want_socket >= 0:
+				return {"ok": false, "error": "s%d 号位没有合法可偷的道具" % want_socket}
 			return {"ok": false, "error": "没有可偷的目标道具"}
 		if not _use_item(
 			t, item_id,
@@ -1742,9 +1953,19 @@ func _agent_use_item(t: int, p, item_id: int, d: Dictionary, now: int) -> Dictio
 func _agent_pick_adrenaline_target(t: int, p, d: Dictionary) -> Dictionary:
 	var invalid = game_state.GetPropertyInvalidItems(p)
 	var want_socket := int(d.get("target", -1))
-	var steal := {}
+	var want_item_id := _agent_item_id(String(d.get("steal_item", ""))) if d.has("steal_item") else -1
+	if want_socket == t:
+		return {}
 	if want_socket >= 0:
 		var main_inv = game_state.get("MAIN_inventory_by_socket")
+		var best := {}
+		var best_score := -1.0
+		var fallback := {}
+		var alive_count := _alive_sockets().size()
+		var plive := _p_live_for(t)
+		var actual0 := _actual_at0(t)
+		var hp := int(p.health_current)
+		var max_hp := _max_hp_of(p)
 		if main_inv is Array and want_socket >= 0 and want_socket < main_inv.size() and main_inv[want_socket] is Array:
 			var slots: Array = main_inv[want_socket]
 			for i in range(slots.size()):
@@ -1756,13 +1977,20 @@ func _agent_pick_adrenaline_target(t: int, p, d: Dictionary) -> Dictionary:
 					continue
 				if invalid is Array and iid < invalid.size() and bool(invalid[iid]):
 					continue
-				steal = {"socket": want_socket, "grid": i, "item_id": iid, "score": 0.1}
-				break
-	if steal.is_empty():
-		steal = _pick_steal_target(
-			t, p, int(_focus_by_seat.get(t, -1)), invalid, _p_live_for(t),
-			_known_at(t, 0), int(p.health_current), _max_hp_of(p), _prev_len
-		)
+				if want_item_id > 0 and iid != want_item_id:
+					continue
+				if fallback.is_empty():
+					fallback = {"socket": want_socket, "grid": i, "item_id": iid, "score": 0.1}
+				var sc := _steal_item_score(iid, p, plive, actual0, hp, max_hp, _prev_len, alive_count)
+				if sc > best_score:
+					best_score = sc
+					best = {"socket": want_socket, "grid": i, "item_id": iid, "score": sc}
+		# 指定了目标座位但该座位无合法可偷道具时，直接返回空报错，绝不私自改偷别人
+		return best if not best.is_empty() else fallback
+	var steal := _pick_steal_target(
+		t, p, int(_focus_by_seat.get(t, -1)), invalid, _p_live_for(t),
+		_actual_at0(t), int(p.health_current), _max_hp_of(p), _prev_len
+	)
 	if steal.is_empty():
 		steal = _pick_any_valid_steal(t, p)
 	return steal
@@ -1834,23 +2062,56 @@ func _agent_observation(t: int, p, plive: float, known0: int, focus: int, shells
 				})
 
 	var opponents := []
+	var steal_targets := []
+	var jam_targets := []
+	var invalid = game_state.GetPropertyInvalidItems(p)
 	var arr = handler.get("instance_property_array")
 	if arr is Array:
 		for q in arr:
 			if not is_instance_valid(q) or int(q.socket_number) == t:
 				continue
+			var qs := int(q.socket_number)
 			var hp := int(q.health_current)
+			# 对手桌面上明牌可见的道具（真人玩家坐在桌前同样看得到）
+			var q_items := []
+			var q_stealable := false
+			if main_inv is Array and qs >= 0 and qs < main_inv.size() and main_inv[qs] is Array:
+				var qslots: Array = main_inv[qs]
+				for qi in range(qslots.size()):
+					var qslot = qslots[qi]
+					if qslot is Dictionary and not qslot.is_empty() and is_instance_valid(qslot.get("item_instance")):
+						var qiid := int(qslot.get("item_id", -1))
+						q_items.append({
+							"grid": qi,
+							"item_id": qiid,
+							"name": _item_name(qiid),
+							"key": String(AGENT_ITEM_NAMES.get(qiid, "unknown")),
+						})
+						if qiid > 0 and qiid != ITEM_ADRENALINE and not (invalid is Array and qiid < invalid.size() and bool(invalid[qiid])):
+							q_stealable = true
+			if q_stealable:
+				steal_targets.append({
+					"seat": qs,
+					"label": String(_role(qs).get("label", "Bot")),
+					"alive": hp > 0,
+					"item_list": q_items,
+				})
 			if hp <= 0:
 				continue
-			opponents.append({
-				"seat": int(q.socket_number),
-				"label": String(_role(int(q.socket_number)).get("label", "Bot")),
+			var opp := {
+				"seat": qs,
+				"label": String(_role(qs).get("label", "Bot")),
 				"hp": hp,
 				"max_hp": _max_hp_of(q),
-				"items": _inventory_used_count(q),
-				"jammed": bool(q.get("is_jammed")),
+				"items": q_items.size(),
+				"item_list": q_items,
+				"jammed": _will_skip_next_turn(q),
+				"jam_immune": _is_jam_immune(q),
 				"holding": bool(q.get("is_holding_shotgun")),
-			})
+			}
+			opponents.append(opp)
+			if not bool(q.get("is_jammed")):
+				jam_targets.append(opp)
 
 	var table_out := []
 	var tbl := _table_of(t)
@@ -1881,24 +2142,41 @@ func _agent_observation(t: int, p, plive: float, known0: int, focus: int, shells
 			next_src = String(src_map[0])
 
 	var actions := []
-	if bool(p.get("is_holding_shotgun")):
+	var holding_gun := bool(p.get("is_holding_shotgun"))
+	var alive_count := _alive_sockets().size()
+	if holding_gun:
 		for o in opponents:
 			actions.append({"action": "shoot", "target": int(o["seat"])})
 		actions.append({"action": "shoot", "target": t, "note": "对自己开枪"})
 	else:
 		actions.append({"action": "pickup"})
-	for it in items:
-		var act := {
-			"action": "use",
-			"item": String(it["key"]),
-			"item_id": int(it["item_id"]),
-			"name": String(it["name"]),
-		}
-		if int(it["item_id"]) == ITEM_JAMMER:
-			act["targets"] = opponents.duplicate()
-		elif int(it["item_id"]) == ITEM_ADRENALINE:
-			act["targets"] = opponents.duplicate()
-		actions.append(act)
+		var seen_use := {}
+		for it in items:
+			var iid := int(it["item_id"])
+			if seen_use.has(iid):
+				continue
+			if iid == ITEM_HANDSAW and bool(game_state.get("MAIN_barrel_sawed_off")):
+				continue
+			if iid == ITEM_JAMMER and jam_targets.is_empty():
+				continue
+			if iid == ITEM_REMOTE and alive_count < 3:
+				continue
+			if iid == ITEM_ADRENALINE and steal_targets.is_empty():
+				continue
+			seen_use[iid] = true
+			var act := {
+				"action": "use",
+				"item": String(it["key"]),
+				"item_id": iid,
+				"name": String(it["name"]),
+			}
+			if iid == ITEM_JAMMER:
+				act["targets"] = jam_targets.duplicate()
+			elif iid == ITEM_ADRENALINE:
+				act["targets"] = steal_targets.duplicate()
+			elif iid == ITEM_PHONE and shells_left <= 2:
+				act["note"] = "剩余不足3发，使用无信息"
+			actions.append(act)
 	actions.append({"action": "pass"})
 
 	var feed := []
@@ -1914,9 +2192,33 @@ func _agent_observation(t: int, p, plive: float, known0: int, focus: int, shells
 
 	var ready_ms := maxi(0, _action_gate - now)
 	var blocked := ""
+	var cur_turn_s := int(game_state.get("MAIN_active_current_turn_socket"))
+	var has_turn := bool(p.get("has_turn"))
+	var grabbing_now := bool(game_state.get("MAIN_item_grabbing_in_progress"))
+	var loading_now := bool(game_state.get("MAIN_shotgun_loading_in_progress"))
+	var winning_now := bool(game_state.get("MAIN_running_win_routine"))
+	var fp_shoot_ready := _is_first_person_shoot_ready(p, now)
 	if not _pending_secondary.is_empty():
 		blocked = "secondary"
 		ready_ms = maxi(ready_ms, maxi(0, int(_pending_secondary.get("ready_at", 0)) - now) + 400)
+	elif not _agent_plan.is_empty():
+		blocked = "plan"
+		ready_ms = maxi(ready_ms, 500)
+	elif cur_turn_s == t and (not has_turn or not fp_shoot_ready or bool(p.get("is_viewing_jammer")) or bool(p.get("is_stealing_item"))):
+		# 开枪/用道具动画（~4.7s）或主视角举枪动画（1.55s）尚未播完前，明确标为阻塞，防止 wait 提前拿到旧快照
+		blocked = "animating"
+		ready_ms = maxi(ready_ms, 500)
+
+	var really_my_turn := (
+		cur_turn_s == t
+		and has_turn
+		and int(p.health_current) > 0
+		and not bool(p.get("is_grabbing_items"))
+		and not grabbing_now
+		and not loading_now
+		and not winning_now
+		and shells_left > 0
+	)
 
 	return {
 		"seq": _agent_seq,
@@ -1929,12 +2231,13 @@ func _agent_observation(t: int, p, plive: float, known0: int, focus: int, shells
 		"last_winner": _last_winner,
 		"you_won": _last_winner == _agent_seat,
 		"you_died": _agent_just_died,
-		"your_turn": int(game_state.get("MAIN_active_current_turn_socket")) == t,
+		"your_turn": really_my_turn,
 		"you": {
 			"hp": int(p.health_current),
 			"max_hp": _max_hp_of(p),
-			"holding_shotgun": bool(p.get("is_holding_shotgun")),
-			"jammed": bool(p.get("is_jammed")),
+			"holding_shotgun": holding_gun,
+			"jammed": _will_skip_next_turn(p),
+			"jam_immune": _is_jam_immune(p),
 			"items": items,
 		},
 		"opponents": opponents,
@@ -1995,6 +2298,10 @@ func _agent_emit_game_over() -> void:
 	if is_instance_valid(game_state):
 		cur = int(game_state.get("MAIN_active_round_index")) + 1
 		total = _hud_total_rounds()
+	var turn_log := []
+	var from_idx := clampi(_agent_turn_mark, 0, _agent_events.size())
+	for i in range(from_idx, _agent_events.size()):
+		turn_log.append(String(_agent_events[i]["text"]))
 	_agent_seq += 1
 	_agent_state_last = ""
 	var payload := {
@@ -2008,7 +2315,8 @@ func _agent_emit_game_over() -> void:
 		"your_turn": false,
 		"you": {},
 		"opponents": [],
-		"turn_log": [],
+		"last_result": _agent_last_result,
+		"turn_log": turn_log,
 		"legal_actions": [],
 	}
 	_agent_write_json(_agent_state_path, JSON.stringify(payload))
@@ -2121,9 +2429,9 @@ func _try_disrupt(t: int, p, persona: Dictionary, plive: float, known0: int, hp:
 					_queue_secondary(t, ITEM_JAMMER, jam_target, 0, 0, _pace_ms("secondary"))
 					return true
 
-	# 5b. 遥控器：仅 3 人及以上存活时评估是否反转回合顺序
+	# 5b. 遥控器：仅 3 人及以上存活时评估是否反转回合顺序（同一手内最多用一次，避免反复反来反去白烧道具）
 	var alive := _alive_sockets()
-	if _count(p, ITEM_REMOTE) > 0 and alive.size() >= 3:
+	if _count(p, ITEM_REMOTE) > 0 and alive.size() >= 3 and not _remote_used_this_shot:
 		var order := String(game_state.get("MAIN_active_turn_order"))
 		var rev_order := "CCW" if order == "CW" else "CW"
 		var nxt_cur := _next_alive_socket(t, order)
@@ -2131,15 +2439,19 @@ func _try_disrupt(t: int, p, persona: Dictionary, plive: float, known0: int, hp:
 		if nxt_cur != nxt_rev and nxt_cur >= 0 and nxt_rev >= 0:
 			var p_cur = _seat_by_socket(nxt_cur)
 			var p_rev = _seat_by_socket(nxt_rev)
-			var cur_danger := 0.0 if (is_instance_valid(p_cur) and bool(p_cur.get("is_jammed"))) else _threat_of(t, nxt_cur)
-			var rev_danger := 0.0 if (is_instance_valid(p_rev) and bool(p_rev.get("is_jammed"))) else _threat_of(t, nxt_rev)
+			# 仅当目标尚未跳过本轮（is_jammed && !jammer_checked）时下回合威胁为 0；处于免疫期的对手下回合会解封开枪
+			var cur_danger := 0.0 if _will_skip_next_turn(p_cur) else _threat_of(t, nxt_cur)
+			var rev_danger := 0.0 if _will_skip_next_turn(p_rev) else _threat_of(t, nxt_rev)
 			if rev_danger + 0.15 < cur_danger and randf() < clampf(0.70 - hoard_w * 0.25, 0.35, 0.85):
-				return _use_item(t, ITEM_REMOTE, "遥控器（反转顺序）")
+				if _use_item(t, ITEM_REMOTE, "遥控器（反转顺序）"):
+					_remote_used_this_shot = true
+					return true
 
 	# 5c. 肾上腺素：独立门卫，走原版合法校验与二次偷窃协议
 	if _count(p, ITEM_ADRENALINE) > 0:
 		var invalid = game_state.GetPropertyInvalidItems(p)
-		if invalid is Array and ITEM_ADRENALINE < invalid.size() and not bool(invalid[ITEM_ADRENALINE]):
+		# 同时用 _has_any_valid_steal 兜底，规避原版 GetPropertyInvalidItems 在「肾上腺素+失效手锯/干扰器」混合时的漏判
+		if invalid is Array and ITEM_ADRENALINE < invalid.size() and not bool(invalid[ITEM_ADRENALINE]) and _has_any_valid_steal(t, p):
 			var steal := _pick_steal_target(t, p, focus, invalid, plive, known0, hp, max_hp, shells_left)
 			if not steal.is_empty():
 				var min_score := 0.65 + patience_w * 0.20
@@ -2171,16 +2483,41 @@ func _try_handsaw(t: int, p, persona: Dictionary, plive: float, known0: int, foc
 	return false
 
 
-func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: int) -> void:
+func _send_pickup_shotgun(t: int, p) -> void:
+	# 主视角（is_active）走原版客户端 PickupShotgun()，自动关闭桌面主权限与光标
+	if is_instance_valid(p) and bool(p.get("is_active")):
+		var sg = p.get("shotgun")
+		if is_instance_valid(sg) and sg.has_method("PickupShotgun"):
+			sg.PickupShotgun()
+			return
+	packets.PipeData({
+		"packet category": "MP_PacketVerification",
+		"packet alias": "pickup shotgun request",
+		"sent_from": "client",
+		"packet_id": 10,
+		"sent_from_socket": t,
+	})
+
+
+func _send_shoot_user(t: int, p, target: int) -> void:
+	# 主视角（is_active）走原版客户端 Shoot(null, target)，关闭 ui_you / hover_pan / checking / 手柄提示
+	if is_instance_valid(p) and bool(p.get("is_active")):
+		var sg = p.get("shotgun")
+		if is_instance_valid(sg) and sg.has_method("Shoot"):
+			sg.Shoot(null, target)
+			return
+	packets.PipeData({
+		"packet category": "MP_PacketVerification",
+		"packet alias": "shoot user request",
+		"sent_from": "client",
+		"packet_id": 12,
+		"sent_from_socket": t,
+		"socket_to_shoot": target,
+	})
+
+
+func _strike(t: int, p, persona: Dictionary, plive: float, actual0: int, focus: int) -> void:
 	var now := _now()
-	# known0 是弹序表里的「原始值」，而 plive 已计入逆变器翻转次数。
-	# 逆变器把当前空包翻成实弹后，若仍按原始值判断，就会「翻成实弹还朝自己开」，
-	# 白吃一发实弹。以实际属性为准。
-	var actual0 := known0
-	if known0 != UNKNOWN:
-		var ts := _table_of(t)
-		if not ts.is_empty() and int(ts[0]["flipped"]) % 2 == 1:
-			actual0 = BLANK if known0 == LIVE else LIVE
 	var shoot_self := false
 	if actual0 == BLANK or plive <= 0.001:
 		shoot_self = true
@@ -2193,17 +2530,16 @@ func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: i
 			shoot_self = not shoot_self
 
 	if not bool(p.get("is_holding_shotgun")):
-		packets.PipeData({
-			"packet category": "MP_PacketVerification",
-			"packet alias": "pickup shotgun request",
-			"sent_from": "client",
-			"packet_id": 10,
-			"sent_from_socket": t,
-		})
+		_send_pickup_shotgun(t, p)
+		_pickup_wait_since = now
 		print("[DRV] ", _role(t).get("label"), "(s", t, ") 拾枪")
 		_note("%s 拾枪瞄准" % _role(t).get("label"))
 		# 第一人称拾枪动画约 1.55s，留足间隔避免动画未完提前开枪
-		_action_gate = now + _pace_ms("pickup")
+		_action_gate = now + maxi(_pace_ms("pickup"), 1700 if bool(p.get("is_active")) else 0)
+		return
+
+	# 主视角拾枪后需等 PickupShotgun_FirstPerson 1.55s 协程跑完再开枪，防反写镜头
+	if not _is_first_person_shoot_ready(p, now):
 		return
 
 	var target := t
@@ -2214,14 +2550,7 @@ func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: i
 		else:
 			target = _pick_target(t, persona)
 
-	packets.PipeData({
-		"packet category": "MP_PacketVerification",
-		"packet alias": "shoot user request",
-		"sent_from": "client",
-		"packet_id": 12,
-		"sent_from_socket": t,
-		"socket_to_shoot": target,
-	})
+	_send_shoot_user(t, p, target)
 	_shot_kind = "shot"
 	_shot_socket = t
 	_shot_target = target
@@ -2229,6 +2558,7 @@ func _strike(t: int, p, persona: Dictionary, plive: float, known0: int, focus: i
 	_eject_pending_socket = t
 	_eject_pending_kind = "shot"
 	_eject_pending_at = now
+	_eject_pending_seq = _agent_seq if t == _agent_seat else 0
 	var b := _belief_of(t)
 	var who := "自己" if target == t else "%s(s%d)" % [_role(target).get("label"), target]
 	print(
@@ -2330,6 +2660,64 @@ func _pick_jam_target(t: int, focus: int) -> int:
 
 
 # ---------------------------------------------------------------- 两步道具（干扰器 / 肾上腺素）
+func _cleanup_first_person_jammer_ui(p) -> void:
+	if not is_instance_valid(p):
+		return
+	p.set("is_on_jammer_selection", false)
+	var jm = p.get("jammer_manager")
+	if is_instance_valid(jm):
+		var cols = jm.get("button_colliders")
+		if cols is Array:
+			for c in cols:
+				if is_instance_valid(c):
+					c.set("disabled", true)
+		var brs = jm.get("button_intbranches")
+		if brs is Array:
+			for b in brs:
+				if is_instance_valid(b):
+					b.set("interactionAllowed", false)
+		if jm.has_method("SetJammerControllerPrompts"):
+			jm.SetJammerControllerPrompts(false)
+	var perms = p.get("permissions")
+	if is_instance_valid(perms) and perms.has_method("SetMainPermission"):
+		perms.SetMainPermission(false)
+
+
+## 对齐原版 MP_UserInstanceProperties.ReceivePacket_TimeoutExceeded 的完整两步道具软复位，
+## 避免仅改布尔标志却遗留镜头、低通滤波、手柄提示、干扰器循环音或权限倒置。
+func _reset_secondary_state(p, item_id: int = 0) -> void:
+	if not is_instance_valid(p):
+		return
+	var was_jammer := (item_id == ITEM_JAMMER) or bool(p.get("is_viewing_jammer"))
+	var was_steal := (item_id == ITEM_ADRENALINE) or bool(p.get("is_stealing_item"))
+	var is_act := bool(p.get("is_active"))
+	if was_jammer:
+		_cleanup_first_person_jammer_ui(p)
+		var ii = p.get("item_interaction")
+		if is_instance_valid(ii) and ii.has_method("ReturnJammerAfterTimeout"):
+			ii.ReturnJammerAfterTimeout()
+		p.set("is_viewing_jammer", false)
+	if was_steal:
+		p.set("is_stealing_item", false)
+		if is_act:
+			var cam = p.get("cam")
+			if is_instance_valid(cam) and cam.has_method("BeginLerp"):
+				cam.BeginLerp("home")
+			var flt = inter.get("filter") if is_instance_valid(inter) else null
+			if is_instance_valid(flt) and flt.has_method("PanLowPass_In"):
+				flt.PanLowPass_In()
+			if p.has_method("SetAdrenalineControllerPrompts"):
+				p.SetAdrenalineControllerPrompts(false)
+	p.set("is_on_secondary_interaction", false)
+	p.set("is_interacting_with_item", false)
+	if is_act and (was_jammer or was_steal):
+		var perms = p.get("permissions")
+		if is_instance_valid(perms) and perms.has_method("SetMainPermission"):
+			perms.SetMainPermission(true)
+		if p.has_method("SetTurnControllerPrompts"):
+			p.SetTurnControllerPrompts(true)
+
+
 func _queue_secondary(s: int, item_id: int, target_socket: int, grid: int, target_item_id: int, delay_ms: int) -> void:
 	var now := _now()
 	_pending_secondary = {
@@ -2357,15 +2745,13 @@ func _drive_secondary() -> void:
 					if jt >= 0:
 						_queue_secondary(cur_t, ITEM_JAMMER, jt, 0, 0, 900)
 					else:
-						cp.set("is_viewing_jammer", false)
-						cp.set("is_on_secondary_interaction", false)
+						_reset_secondary_state(cp, ITEM_JAMMER)
 				elif bool(cp.get("is_stealing_item")):
 					var fallback := _pick_any_valid_steal(cur_t, cp)
 					if not fallback.is_empty():
 						_queue_secondary(cur_t, ITEM_ADRENALINE, int(fallback["socket"]), int(fallback["grid"]), int(fallback["item_id"]), 900)
 					else:
-						cp.set("is_stealing_item", false)
-						cp.set("is_on_secondary_interaction", false)
+						_reset_secondary_state(cp, ITEM_ADRENALINE)
 		return
 
 	if now > int(_pending_secondary.get("deadline", 0)):
@@ -2373,9 +2759,7 @@ func _drive_secondary() -> void:
 		var timed_s := int(_pending_secondary.get("seat", -1))
 		var timed_p = _seat_by_socket(timed_s)
 		if is_instance_valid(timed_p):
-			timed_p.set("is_viewing_jammer", false)
-			timed_p.set("is_stealing_item", false)
-			timed_p.set("is_on_secondary_interaction", false)
+			_reset_secondary_state(timed_p, int(_pending_secondary.get("item_id", 0)))
 		_pending_secondary.clear()
 		return
 	if now < int(_pending_secondary.get("ready_at", 0)):
@@ -2388,18 +2772,24 @@ func _drive_secondary() -> void:
 		return
 
 	var item_id := int(_pending_secondary.get("item_id", 0))
+	var deadline := int(_pending_secondary.get("deadline", 0))
+	var is_act := bool(p.get("is_active"))
 	if item_id == ITEM_JAMMER:
 		if not bool(p.get("is_viewing_jammer")):
+			return
+		# 主视角 BootupJammer() 约 2.5s 后才置 is_on_jammer_selection=true，等它播完再确认防 UI 反向弹出
+		if is_act and not bool(p.get("is_on_jammer_selection")) and now < deadline - 2500:
 			return
 		var target_s := int(_pending_secondary.get("target", -1))
 		var tp = _seat_by_socket(target_s)
 		if not is_instance_valid(tp) or int(tp.health_current) <= 0 or bool(tp.get("is_jammed")):
 			target_s = _pick_jam_target(s, -1)
 		if target_s < 0:
-			p.set("is_viewing_jammer", false)
-			p.set("is_on_secondary_interaction", false)
+			_reset_secondary_state(p, ITEM_JAMMER)
 			_pending_secondary.clear()
 			return
+		if is_act:
+			_cleanup_first_person_jammer_ui(p)
 		packets.PipeData({
 			"packet category": "MP_PacketVerification",
 			"packet alias": "secondary item interaction request",
@@ -2420,6 +2810,11 @@ func _drive_secondary() -> void:
 	if item_id == ITEM_ADRENALINE:
 		if not bool(p.get("is_stealing_item")):
 			return
+		# 主视角 BeginItemStealing() 约 3.12s 后打开 bp_adrenaline，等它跑完再偷防协程醒来反写镜头和提示
+		if is_act and now < deadline - 2500:
+			var bpa = p.get("bp_adrenaline")
+			if is_instance_valid(bpa) and not bool(bpa.get("visible")):
+				return
 		var target_s := int(_pending_secondary.get("target", -1))
 		var target_g := int(_pending_secondary.get("grid", -1))
 		var target_iid := int(_pending_secondary.get("target_item_id", 0))
@@ -2428,12 +2823,11 @@ func _drive_secondary() -> void:
 		var valid_slot := _is_valid_main_slot(target_s, target_g, target_iid)
 		if not valid_slot:
 			var invalid = game_state.GetPropertyInvalidItems(p)
-			var retry := _pick_steal_target(s, p, int(_focus_by_seat.get(s, -1)), invalid, _p_live_for(s), _known_at(s, 0), int(p.health_current), _max_hp_of(p), _prev_len)
+			var retry := _pick_steal_target(s, p, int(_focus_by_seat.get(s, -1)), invalid, _p_live_for(s), _actual_at0(s), int(p.health_current), _max_hp_of(p), _prev_len)
 			if retry.is_empty():
 				retry = _pick_any_valid_steal(s, p)
 			if retry.is_empty():
-				p.set("is_stealing_item", false)
-				p.set("is_on_secondary_interaction", false)
+				_reset_secondary_state(p, ITEM_ADRENALINE)
 				_pending_secondary.clear()
 				return
 			target_s = int(retry["socket"])
@@ -2454,9 +2848,6 @@ func _drive_secondary() -> void:
 		})
 		print("[DRV] ", _role(s).get("label"), "(s", s, ") 偷取并发动 -> ", _role(target_s).get("label"), " 的 ", _item_name(target_iid))
 		_note("%s 肾上腺素偷走 %s 的%s" % [_role(s).get("label"), _role(target_s).get("label"), _item_name(target_iid)])
-		# 偷到逆变器时，全局计数会下降，但这一发并没有被翻转；记下来供 _on_inverter_observed 排除。
-		_last_steal_iid = target_iid
-		_last_steal_at = now
 		if target_iid == ITEM_BEER:
 			# 偷来的啤酒会被游戏立刻喝掉：先挂上待确认动作，
 			# 退弹时才能记成「喝啤酒，退掉一发…」而不是「打出」。
@@ -2466,6 +2857,7 @@ func _drive_secondary() -> void:
 			_eject_pending_socket = s
 			_eject_pending_kind = "beer"
 			_eject_pending_at = now
+			_eject_pending_seq = _agent_seq if s == _agent_seat else 0
 
 		# 衔接偷来道具产生的私密信息或二次交互
 		_pending_secondary.clear()
@@ -2475,6 +2867,8 @@ func _drive_secondary() -> void:
 				"kind": "magnifier",
 				"before": 0,
 				"steal": true,
+				"target_seat": target_s,
+				"target_grid": target_g,
 				"deadline": now + 6000,
 			}
 		elif target_iid == ITEM_PHONE:
@@ -2484,6 +2878,8 @@ func _drive_secondary() -> void:
 				"kind": "phone",
 				"before": 0,
 				"steal": true,
+				"target_seat": target_s,
+				"target_grid": target_g,
 				"deadline": now + 6000,
 			}
 		elif target_iid == ITEM_JAMMER:
@@ -2517,7 +2913,8 @@ func _pick_any_valid_steal(t: int, p) -> Dictionary:
 	if not (main_inv is Array):
 		return {}
 	for q in arr:
-		if not is_instance_valid(q) or int(q.socket_number) == t or int(q.health_current) <= 0:
+		# 原版阵亡玩家的桌面遗留道具仍允许被肾上腺素偷取（见 MP_DeathManager / MP_UserPermissions）
+		if not is_instance_valid(q) or int(q.socket_number) == t:
 			continue
 		var s := int(q.socket_number)
 		if s < 0 or s >= main_inv.size() or not (main_inv[s] is Array):
@@ -2547,7 +2944,8 @@ func _pick_steal_target(t: int, p, prefer: int, invalid, plive: float, known0: i
 		return best
 	var alive_count := _alive_sockets().size()
 	for q in arr:
-		if not is_instance_valid(q) or int(q.socket_number) == t or int(q.health_current) <= 0:
+		# 与原版 GetPropertyInvalidItems 对齐：包含本场阵亡者桌上的遗留道具
+		if not is_instance_valid(q) or int(q.socket_number) == t:
 			continue
 		var s := int(q.socket_number)
 		if s < 0 or s >= main_inv.size() or not (main_inv[s] is Array):
@@ -2688,12 +3086,13 @@ func _heartbeat() -> void:
 			if not is_instance_valid(p):
 				continue
 			var s := int(p.socket_number)
+			var tag := "(DEAD)" if int(p.health_current) <= 0 else ("(JAM)" if _will_skip_next_turn(p) else "")
 			parts.append(
 				"s%d/%s hp=%s%s" % [
 					s,
 					_role(s).get("label"),
 					p.health_current,
-					"(JAM)" if bool(p.get("is_jammed")) else ("" if int(p.health_current) > 0 else "(DEAD)"),
+					tag,
 				]
 			)
 	var b0 := _belief_of(int(_active_seats[0])) if not _active_seats.is_empty() else {"live": 0, "blank": 0}
@@ -2857,6 +3256,8 @@ func _hud_sequence_public() -> Array:
 	var t := _table_of(_agent_seat)
 	for it in t:
 		var v := int(it["value"])
+		if v != UNKNOWN and int(it.get("flipped", 0)) % 2 == 1:
+			v = BLANK if v == LIVE else LIVE
 		if v == LIVE:
 			out.append("live")
 		elif v == BLANK:
@@ -2889,7 +3290,7 @@ func _hud_seats_payload() -> Array:
 			"max_hp": _max_hp_of(p),
 			"items": _inventory_used_count(p),
 			"turn": int(s) == turn_s,
-			"jammed": bool(p.get("is_jammed")),
+			"jammed": _will_skip_next_turn(p),
 			"holding": bool(p.get("is_holding_shotgun")),
 			"focus": int(_focus_by_seat.get(s, -1)),
 		})
@@ -2910,10 +3311,15 @@ func _write_hud_state(force: bool) -> void:
 	# 导出一个会随时间变化的等待毫秒数，让面板每 0.2 秒都有新数据可渲染。
 	var agent_turn := false
 	var agent_wait_ms := 0
+	var rem_live := -1
+	var rem_blank := -1
 	if _agent_enabled and _agent_seat >= 0:
 		agent_turn = int(game_state.get("MAIN_active_current_turn_socket")) == _agent_seat
 		if agent_turn and _agent_deadline > 0:
 			agent_wait_ms = maxi(0, _agent_deadline - _now())
+		var ab := _belief_of(_agent_seat)
+		rem_live = int(ab["live"])
+		rem_blank = int(ab["blank"])
 
 	var payload := {
 		"visible": (not _hud_user_hidden) and (not _hud_should_hide()),
@@ -2924,6 +3330,8 @@ func _write_hud_state(force: bool) -> void:
 		"stage": _hud_stage_text(),
 		"sawed_off": bool(game_state.get("MAIN_barrel_sawed_off")),
 		"sequence": _hud_sequence_public(),
+		"remaining_live": rem_live,
+		"remaining_blank": rem_blank,
 		"seats": _hud_seats_payload(),
 		"feed": feed,
 		"agent_enabled": _agent_enabled,

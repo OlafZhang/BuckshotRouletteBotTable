@@ -55,7 +55,13 @@ def read_pck_info(path: str) -> dict:
         pck_start = size - 12 - pck_size
         if pck_start < 0 or pck_start + 100 > size:
             raise PatchError("PCK 头部偏移异常，无法安全解析")
+        if bytes(mm[pck_start : pck_start + 4]) != b"GDPC":
+            raise PatchError("PCK 头部缺少 GDPC 魔数，偏移校验失败")
         _ver, vmaj, vmin, vpat, flags = struct.unpack_from("<5I", mm, pck_start + 4)
+        if _ver != 2:
+            raise PatchError(f"不支持的 PCK 格式版本：{_ver}（仅支持 Godot 4 PCK v2）")
+        if flags & 1:
+            raise PatchError("该 PCK 目录已加密，不支持原位补丁")
         file_base = struct.unpack_from("<Q", mm, pck_start + 24)[0]
         count = struct.unpack_from("<I", mm, pck_start + 96)[0]
 

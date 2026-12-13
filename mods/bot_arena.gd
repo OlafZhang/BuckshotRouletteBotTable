@@ -20,6 +20,8 @@ func _ready() -> void:
 	if not GlobalVariables.mp_debugging:
 		print("[BOT] 检测到未启用 mp_debugging，保持原版启动流程")
 		return
+	# 禁用原版 mp_debugging 裸露的变速/冻结/切语言调试热键（- / , / . / End / Q / E），避免误触卡死
+	GlobalVariables.set_process_unhandled_input(false)
 	_restore_locale()
 	_apply_match_customization()
 	call_deferred("_boot")

@@ -60,7 +60,7 @@ PACE_PROFILES = {
     "fast": {
         "action": [400, 900],
         "grab": [300, 600],
-        "pickup": [500, 900],
+        "pickup": [1700, 2000],
         "secondary": [400, 900],
     },
 }
@@ -410,7 +410,7 @@ def cmd_play(args: argparse.Namespace) -> int:
     })
 
     mode_text = (
-        f"内置 {args.agent_persona} 代打 0 号位"
+        f"内置 {args.agent_persona} 代打 {seat} 号位"
         if args.auto
         else f"AGENT 接管 {seat} 号位（单步超时 {args.timeout}s，超时会回退内置策略）"
     )
@@ -590,7 +590,12 @@ def parse_step(text: str) -> dict:
             raise ValueError("use 需要道具名，例如 use handsaw")
         step = {"action": "use", "item": parts[1]}
         if len(parts) > 2:
-            step["target"] = int(parts[2])
+            try:
+                step["target"] = int(parts[2])
+            except ValueError as exc:
+                raise ValueError(f"目标座位必须是数字：{parts[2]}") from exc
+        if len(parts) > 3:
+            step["steal_item"] = parts[3]
         return step
     raise ValueError(f"看不懂这一步：{text}")
 
@@ -601,6 +606,11 @@ def print_observation(st: dict) -> None:
         winner_note = ""
         if st.get("last_winner") is not None and int(st.get("last_winner", -1)) >= 0:
             winner_note = "，最后一场赢家是 s%d" % int(st.get("last_winner"))
+        turn_log = st.get("turn_log", []) or []
+        if turn_log:
+            print("终局事件：")
+            for line in turn_log[-8:]:
+                print(f"      - {line}")
         print(
             f"对局结束（打到第 {st.get('round', '?')}/{st.get('round_total', '?')} 场{winner_note}）。"
             "用 python bot_agent.py stop 收桌，或者再 play 一局。"
@@ -626,12 +636,16 @@ def print_observation(st: dict) -> None:
         flags = []
         if o.get("jammed"):
             flags.append("被干扰")
+        elif o.get("jam_immune"):
+            flags.append("干扰免疫")
         if o.get("holding"):
             flags.append("持枪")
         suffix = (" · " + " · ".join(flags)) if flags else ""
+        item_list = o.get("item_list") or []
+        items_detail = f"（{_fmt_items(item_list)}）" if item_list else ""
         opp_lines.append(
             f"      s{o.get('seat')} {o.get('label')} HP {o.get('hp')}/{o.get('max_hp')}"
-            f" · 道具×{o.get('items')}{suffix}"
+            f" · 道具×{o.get('items')}{items_detail}{suffix}"
         )
     print("对手  " + ("\n".join(opp_lines).lstrip() if opp_lines else "（无）"))
     pub = st.get("public_shells", {}) or {}
@@ -692,7 +706,15 @@ def print_observation(st: dict) -> None:
     acts = []
     for a in st.get("legal_actions", []) or []:
         if a.get("action") == "use":
-            acts.append(f"use {a.get('item')}" + (f" {a.get('target')}" if a.get("target") else ""))
+            tlist = a.get("targets")
+            if isinstance(tlist, list) and tlist:
+                seats_s = "/".join(str(t.get("seat")) for t in tlist if isinstance(t, dict) and t.get("seat") is not None)
+                acts.append(f"use {a.get('item')} <{seats_s}>")
+            elif a.get("target") is not None:
+                acts.append(f"use {a.get('item')} {a.get('target')}")
+            else:
+                note = f"({a.get('note')})" if a.get("note") else ""
+                acts.append(f"use {a.get('item')}{note}")
         elif a.get("action") == "shoot":
             acts.append(f"shoot {a.get('target')}")
         else:
@@ -711,19 +733,15 @@ def cmd_wait(args: argparse.Namespace) -> int:
         cur = read_json(state) or {}
         start_seq = int(cur.get("seq", 0))
     deadline = time.time() + float(args.timeout)
-    printed_seq = -1
     last_stage = ""
     while time.time() < deadline:
         st = read_json(state)
         if st:
             if bool(st.get("game_over")):
-                winner_note = ""
-                if st.get("last_winner") is not None and int(st.get("last_winner", -1)) >= 0:
-                    winner_note = "，最后一场赢家是 s%d" % int(st.get("last_winner"))
-                print(
-                    f"对局结束（打到第 {st.get('round', '?')}/{st.get('round_total', '?')} 场{winner_note}）。"
-                    "可以 stop 收桌，或者再 play 一局。"
-                )
+                if args.json:
+                    print(json.dumps(st, ensure_ascii=False, indent=2))
+                else:
+                    print_observation(st)
                 return 0
             seq = int(st.get("seq", 0))
             ready = int(st.get("ready_in_ms", 0) or 0)
@@ -733,13 +751,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
             # --any 也要放宽阶段过滤：装填 / 分发道具时同样能看快照，
             # 否则文档说的「对手回合也能打印」在这两个阶段会失效。
             stage_ok = stage == "对枪中" or args.any
-            if my_turn and stage_ok and (ready <= 0 or args.now) and seq != printed_seq and seq > start_seq:
+            if my_turn and stage_ok and (ready <= 0 or args.now) and seq > start_seq:
                 if args.json:
                     print(json.dumps(st, ensure_ascii=False, indent=2))
                 else:
                     print_observation(st)
                 return 0
-            printed_seq = seq
         time.sleep(0.25)
     hint = f"当前阶段：{last_stage}" if last_stage else "还没读到观察文件"
     print(f"等待超时（{hint}）。还没轮到我，或游戏还在播上一步动作。稍后再 wait 一次即可。")
@@ -780,12 +797,22 @@ def cmd_act(args: argparse.Namespace) -> int:
             return 2
         payload["item"] = targets[0]
         if len(targets) > 1:
-            payload["target"] = int(targets[1])
+            try:
+                payload["target"] = int(targets[1])
+            except ValueError:
+                print(f"目标座位必须是数字（如 1 / 2），收到：{targets[1]}")
+                return 2
+        if len(targets) > 2:
+            payload["steal_item"] = targets[2]
     elif args.action == "shoot":
         if not targets:
             print("shoot 需要目标座位，例如：act shoot 2（打自己用 shoot 0）")
             return 2
-        payload["target"] = int(targets[0])
+        try:
+            payload["target"] = int(targets[0])
+        except ValueError:
+            print(f"shoot 目标座位必须是数字（如 0 / 2），收到：{targets[0]}")
+            return 2
     elif targets:
         print(f"{args.action} 不接受额外参数")
         return 2
@@ -816,19 +843,30 @@ def cmd_act(args: argparse.Namespace) -> int:
                         print(f"说明：{note}")
                     # 开枪 / 喝啤酒这类动作，等动画播完再读一次实际结果
                     wait_result = args.action == "shoot" or (
-                        args.action == "use" and targets and targets[0].lower() == "beer"
+                        args.action == "use" and targets and targets[0].lower() in ("beer", "eject")
                     )
                     if wait_result:
-                        time.sleep(2.5)
-                        st2 = read_json(state)
-                        if st2:
-                            res = st2.get("last_result") or {}
-                            if res:
+                        res_deadline = time.time() + 4.5
+                        matched_st = None
+                        while time.time() < res_deadline:
+                            st2 = read_json(state)
+                            if st2:
+                                res = st2.get("last_result") or {}
+                                if res and int(res.get("action_seq", -1)) == payload["seq"]:
+                                    matched_st = st2
+                                    break
+                                if bool(st2.get("game_over")):
+                                    matched_st = st2
+                                    break
+                            time.sleep(0.2)
+                        if matched_st:
+                            res = matched_st.get("last_result") or {}
+                            if res and int(res.get("action_seq", -1)) == payload["seq"]:
                                 print(
                                     f"结果：打出{res.get('shell_cn', '?')}"
-                                    f"（弹夹剩 {st2.get('shells_left')} 发）"
+                                    f"（弹夹剩 {matched_st.get('shells_left')} 发）"
                                 )
-                            if bool(st2.get("game_over")):
+                            if bool(matched_st.get("game_over")):
                                 print("对局已结束，记得 stop 收桌。")
                     return 0
                 print(f"没执行成：{result.get('error', '未知原因')}")
