@@ -10,6 +10,3 @@ BotTableHud.json.tmp
 
 # 本机权限诊断记录（一次性排查产物）
 .acl-recovery/
-
-# README 原始大图素材：仓库只收录压缩后的 jpg
-readme_img/ghost.png

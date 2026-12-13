@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="readme_img/gameplay.png" alt="BotTable 实机牌桌" width="900">
+<img src="readme_img/gameplay.jpg" alt="BotTable 实机牌桌" width="900">
 
 # BotTable · 恶魔轮盘离线 Bot 牌桌
 
@@ -37,7 +37,7 @@
 - **规则可调**：内置 5 套预设（原版标准、纯枪法、道具狂欢、一血生死局、侦察与算计），也能逐项自己改
 
 <div align="center">
-<img src="readme_img/demo.png" alt="BotTable 实机演示" width="860">
+<img src="readme_img/demo.jpg" alt="BotTable 实机演示" width="860">
 <sub>实机演示：Bot 在真实游戏里对枪（纯观战模式右上角还有实况悬浮窗）</sub>
 </div>
 
@@ -63,6 +63,11 @@
 
 > 如果游戏装在 `Program Files` 这类受保护目录，启动器会弹一次 UAC 问你借权限改文件，允许即可。
 > 运行期间请让启动器窗口开着 —— 关掉它，自动还原的「守门人」就没了，下次打开点一次「还原为原版」即可补救。
+
+<div align="center">
+<img src="readme_img/launcher.jpg" alt="BotTable 启动器界面" width="520">
+<sub>启动器：模式、上桌人数、每个座位坐哪只鬼、对局规则，一处调完再开桌</sub>
+</div>
 
 ### 界面里能调什么
 
