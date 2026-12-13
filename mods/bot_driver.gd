@@ -934,7 +934,10 @@ func _track() -> void:
 			# 弹序表：移除已打出的那几发，用实际值校准，再按剩余配比推断
 			_table_shift(s, delta_n)
 			_table_align(s, n)
-			_table_calibrate(s, actual)
+			# 人类玩家走原版 UI 发包，驱动只能在数量变化后去读 MAIN_shell_to_eject，
+			# 可能读到上一发的残留值。拿错弹种去校准会把所有人的已知弹位一起清空，
+			# 所以只相信驱动自己发起的那一发。
+			_table_calibrate(s, actual if from_driver else UNKNOWN)
 			_table_infer(s)
 		_phone_used_this_shot = false
 		_inverted_this_shot = false
