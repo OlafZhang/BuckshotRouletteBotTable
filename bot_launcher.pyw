@@ -908,6 +908,7 @@ class Launcher(tk.Tk):
             "bot_table_dir": BASE,
             "human_seat": 0,
             "human_autopilot": spectating,
+            "human_controller": "bot" if spectating else "human",
             "active_seats": active_seats,
             "bots": bots,
             "match_customization": match_customization,

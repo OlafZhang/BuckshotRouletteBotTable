@@ -369,6 +369,9 @@ def cmd_play(args: argparse.Namespace) -> int:
         if p not in DEFAULT_PERSONAS:
             print(f"没有这只鬼：{p}（可选：{'、'.join(DEFAULT_PERSONAS)}）")
             return 2
+    if args.agent_persona not in DEFAULT_PERSONAS:
+        print(f"没有这只鬼：{args.agent_persona}（可选：{'、'.join(DEFAULT_PERSONAS)}）")
+        return 2
 
     seats, bots = _seat_plan(total, seat, personas)
     pace = _pace_from_args(args)
@@ -1003,7 +1006,7 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("--pacing", help="逐项覆盖节奏，如 action=4000,8000;grab=2600,4200")
     play.add_argument("--auto", action="store_true", help="不开外部接管，让内置 bot 坐主视角代打")
     play.add_argument("--no-hud", action="store_true", help="不显示右上角战况面板")
-    play.add_argument("--agent-persona", default="Pinky", help="--auto 时代打的性格，默认 Pinky")
+    play.add_argument("--agent-persona", default="Pinky", choices=DEFAULT_PERSONAS, help="--auto 时代打的性格，默认 Pinky")
     play.add_argument("--watch", action="store_true", help="前台等到游戏结束并自动还原")
     play.set_defaults(func=cmd_play)
 

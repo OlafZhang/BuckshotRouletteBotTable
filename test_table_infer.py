@@ -89,10 +89,20 @@ class SeatBelief:
     def __init__(self, live: int, blank: int):
         self.live = live
         self.blank = blank
+        self.unreliable = False
         self.table = [{"value": UNKNOWN, "src": "", "flipped": 0} for _ in range(live + blank)]
         self.infer()
 
+    def mark_unreliable(self):
+        self.unreliable = True
+        for x in self.table:
+            if x["src"] == "inference":
+                x["value"] = UNKNOWN
+                x["src"] = ""
+
     def infer(self):
+        if self.unreliable:
+            return
         t = self.table
         if not t:
             return
@@ -122,6 +132,9 @@ class SeatBelief:
             self.table[0]["flipped"] += 1
         self.infer()
 
+    def miss_invert(self):
+        self.mark_unreliable()
+
     def magnifier(self, seen_actual: int):
         assert self.table
         flipped0 = (self.table[0]["flipped"] % 2) == 1
@@ -150,6 +163,8 @@ class SeatBelief:
             return UNKNOWN
         v = self.table[0]["value"]
         if v == UNKNOWN:
+            if self.unreliable:
+                return UNKNOWN
             if self.live <= 0 and self.blank > 0:
                 v = BLANK
             elif self.blank <= 0 and self.live > 0:
@@ -173,7 +188,19 @@ class SeatBelief:
         p = (rl / tot) if tot > 0 else 0.5
         if flipped0:
             p = 1.0 - p
+        if self.unreliable:
+            p = max(0.05, min(0.95, 0.5 + (p - 0.5) * 0.65))
         return p
+
+    def has_unknown_phone_target(self) -> bool:
+        n = len(self.table)
+        if n <= 2:
+            return False
+        hi = min(n - 1, 6)
+        for idx in range(2, hi + 1):
+            if self.table[idx]["value"] == UNKNOWN:
+                return True
+        return False
 
 
 def _run_inverter_tests():
@@ -221,7 +248,30 @@ def _run_inverter_tests():
     b5.eject(LIVE)
     assert (b5.live, b5.blank) == (0, 0)
 
-    print("OK：统一原始坐标系（逆变器/放大镜/退弹）全部 5 组回归测试通过")
+    # 6) 漏看逆变器 -> 标记 unreliable 并清 inference，下一发打出实弹绝不误推全空包
+    b6 = SeatBelief(1, 2)
+    b6.miss_invert()
+    assert b6.unreliable is True
+    b6.eject(LIVE)
+    assert (b6.live, b6.blank) == (0, 2)
+    assert b6.actual0() == UNKNOWN, f"漏看逆变器后不应下确定结论，实得 {b6.actual0()}"
+    assert 0.05 <= b6.p_live() <= 0.95, f"漏看逆变器后概率应阻尼在 [0.05, 0.95]，实得 {b6.p_live()}"
+
+    # 7) 电话抽检窗口 [2 .. min(n-1, 6)]：剩 3 发且第 3 发已知 -> 信息增量为 0
+    b7 = SeatBelief(2, 1)
+    b7.table[2]["value"] = LIVE
+    b7.table[2]["src"] = "phone"
+    assert b7.has_unknown_phone_target() is False
+    # 8 发弹夹且前 7 发 [2..6] 均已知、仅第 8 发未知 -> 原版截断至第 7 发，窗口内无未知
+    b8 = SeatBelief(4, 4)
+    for idx in range(2, 7):
+        b8.table[idx]["value"] = LIVE if idx % 2 == 0 else BLANK
+        b8.table[idx]["src"] = "phone"
+    assert b8.has_unknown_phone_target() is False
+    b8.table[6]["value"] = UNKNOWN
+    assert b8.has_unknown_phone_target() is True
+
+    print("OK：统一原始坐标系、漏看逆变器防护与电话窗口全部 7 组回归测试通过")
 
 
 _run_inverter_tests()
