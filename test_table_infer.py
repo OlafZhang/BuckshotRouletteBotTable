@@ -202,6 +202,40 @@ class SeatBelief:
                 return True
         return False
 
+    def believes_all_remaining_blank(self) -> bool:
+        n = len(self.table)
+        if n <= 0:
+            return False
+        for i in range(n):
+            v = self.table[i]["value"]
+            if v == UNKNOWN:
+                if self.unreliable:
+                    return False
+                if self.live <= 0 and self.blank > 0 and self.live + self.blank > i:
+                    v = BLANK
+                elif self.blank <= 0 and self.live > 0 and self.live + self.blank > i:
+                    v = LIVE
+                else:
+                    return False
+            flipped = (self.table[i]["flipped"] % 2) == 1
+            actual = (BLANK if v == LIVE else LIVE) if flipped else v
+            if actual != BLANK:
+                return False
+        return True
+
+
+def remote_is_beneficial(alive: list[int], me: int, target: int, order: str, target_will_skip: bool = False) -> bool:
+    if len(alive) < 3 or me not in alive or target not in alive or target == me:
+        return False
+    if target_will_skip:
+        return False
+    n = len(alive)
+    idx_t = alive.index(me)
+    idx_target = alive.index(target)
+    steps_cur = (idx_target - idx_t + n) % n if order == "CW" else (idx_t - idx_target + n) % n
+    steps_rev = n - steps_cur
+    return steps_rev > steps_cur
+
 
 def _run_inverter_tests():
     # 1) 旁观者首发未知（1实2空），对手把空包翻成实弹打出 -> 剩 1实1空，绝不误推全空包
@@ -274,4 +308,48 @@ def _run_inverter_tests():
     print("OK：统一原始坐标系、漏看逆变器防护与电话窗口全部 7 组回归测试通过")
 
 
+def _run_remote_and_pinky_tests():
+    # 1) 4 人局 CW (0->1->2->3)：下家 1 延后有利；对桌 2 无变化攒着；上家 3 反而提前攒着
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 1, "CW") is True
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 2, "CW") is False
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 3, "CW") is False
+    # 2) 4 人局 CCW (0->3->2->1)：下家 3 延后有利；对桌 2、上家 1 攒着
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 3, "CCW") is True
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 2, "CCW") is False
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 1, "CCW") is False
+    # 3) 3 人局 CW (0->1->3)：下家 1 延后有利；上家 3 攒着
+    assert remote_is_beneficial([0, 1, 3], 0, 1, "CW") is True
+    assert remote_is_beneficial([0, 1, 3], 0, 3, "CW") is False
+    # 4) 2 人局与已受干扰跳过目标：一律攒着
+    assert remote_is_beneficial([0, 2], 0, 2, "CW") is False
+    assert remote_is_beneficial([0, 1, 2, 3], 0, 1, "CW", target_will_skip=True) is False
+
+    # 5) Pinky 信念弹序剩余全空弹判断
+    p1 = SeatBelief(0, 2)
+    assert p1.believes_all_remaining_blank() is True
+    # 已被逆变器翻成实弹 -> 不再全空
+    p1.invert()
+    assert p1.believes_all_remaining_blank() is False
+    # 1实1空，仅第 0 发放大镜确认为空 -> 剩余不全空
+    p2 = SeatBelief(1, 1)
+    p2.magnifier(BLANK)
+    assert p2.believes_all_remaining_blank() is False
+    # 剩 1 发实弹但被翻成空弹 -> 实际剩余全空，打自己保下轮先手
+    p3 = SeatBelief(1, 0)
+    p3.invert()
+    assert p3.believes_all_remaining_blank() is True
+    # 漏看污染时未知不判全空；仅剩 1 发且放大镜证实为空弹时判全空
+    p4 = SeatBelief(0, 2)
+    p4.mark_unreliable()
+    assert p4.believes_all_remaining_blank() is False
+    p5 = SeatBelief(1, 1)
+    p5.mark_unreliable()
+    p5.eject(LIVE)
+    p5.magnifier(BLANK)
+    assert p5.believes_all_remaining_blank() is True
+
+    print("OK：遥控器目的性延后与 Pinky 全空弹保先手回归测试全部通过")
+
+
 _run_inverter_tests()
+_run_remote_and_pinky_tests()

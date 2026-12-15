@@ -962,6 +962,22 @@ func _actual_at0(s: int) -> int:
 	return k0
 
 
+## 判断座位 s 按自身信念弹序是否确信「剩余全部弹药均为实际空包」（已计入逆变器翻转奇偶性）。
+func _believes_all_remaining_blank(s: int, shells_left: int) -> bool:
+	if shells_left <= 0:
+		return false
+	var t := _table_of(s)
+	for i in range(shells_left):
+		var ki := _known_at(s, i)
+		if ki == UNKNOWN:
+			return false
+		var flipped := (i < t.size()) and (int(t[i]["flipped"]) % 2 == 1)
+		var actual := (BLANK if ki == LIVE else LIVE) if flipped else ki
+		if actual != BLANK:
+			return false
+	return true
+
+
 func _src_label(src: String) -> String:
 	match src:
 		"magnifier":
@@ -2550,6 +2566,9 @@ func _try_scout(t: int, p, persona: Dictionary, plive: float, known0: int, shell
 func _try_inverter(t: int, p, persona: Dictionary, plive: float, known0: int, shells_left: int, focus: int) -> bool:
 	if _count(p, ITEM_INVERTER) <= 0 or _inverted_this_shot:
 		return false
+	# Pinky 谨慎策略：若自身信念弹序剩余全是空弹，哪怕手上有逆变器也不用，全部打自己以保下轮先手
+	if String(_role(t).get("persona", "")) == "Pinky" and _believes_all_remaining_blank(t, shells_left):
+		return false
 	var sure_blank := (known0 == BLANK) or (plive <= 0.001)
 	var has_saw := _count(p, ITEM_HANDSAW) > 0 or bool(game_state.get("MAIN_barrel_sawed_off"))
 	var fp = _seat_by_socket(focus) if focus >= 0 else null
@@ -2586,26 +2605,36 @@ func _try_beer(t: int, p, persona: Dictionary, plive: float, known0: int, shells
 	return false
 
 
-## 评估当前使用遥控器反转回合顺序是否能让下家威胁显著降低（跳过已受干扰者）
-func _remote_is_beneficial(t: int) -> bool:
+## 评估当前使用遥控器反转回合顺序是否能让「本 Bot 认定的对手」更晚轮到行动。
+## 例：4 人局顺序 A-B-C-D，A 认为 B 有威胁（下家，步数 1），反转成 A-D-C-B 后 B 变步数 3 -> 有利；
+## 若对手是对桌 C（步数 2，反转后仍为 2）或上家 D（步数 3 -> 1），则没必要调转，先攒着。
+func _remote_is_beneficial(t: int, focus: int = -1) -> bool:
 	var alive := _alive_sockets()
 	if alive.size() < 3:
 		return false
-	var order := String(game_state.get("MAIN_active_turn_order"))
-	var rev_order := "CCW" if order == "CW" else "CW"
-	var nxt_cur := _next_alive_socket(t, order)
-	var nxt_rev := _next_alive_socket(t, rev_order)
-	if nxt_cur == nxt_rev or nxt_cur < 0 or nxt_rev < 0:
+	var idx_t := alive.find(t)
+	if idx_t < 0:
 		return false
-	var p_cur = _seat_by_socket(nxt_cur)
-	var p_rev = _seat_by_socket(nxt_rev)
-	var cur_danger := 0.0 if _will_skip_next_turn(p_cur) else _threat_of(t, nxt_cur)
-	var rev_danger := 0.0 if _will_skip_next_turn(p_rev) else _threat_of(t, nxt_rev)
-	return rev_danger + 0.15 < cur_danger
+	var target := focus
+	if target < 0 or target == t or not alive.has(target):
+		target = int(_focus_by_seat.get(t, -1))
+	if target < 0 or target == t or not alive.has(target):
+		target = _choose_focus(t)
+	if target < 0 or target == t or not alive.has(target):
+		return false
+	var p_target = _seat_by_socket(target)
+	# 目标下一回合已被干扰器跳过，无需再浪费遥控器推迟
+	if _will_skip_next_turn(p_target):
+		return false
+	var n := alive.size()
+	var idx_target := alive.find(target)
+	var order := String(game_state.get("MAIN_active_turn_order"))
+	var steps_cur := (idx_target - idx_t + n) % n if order == "CW" else (idx_t - idx_target + n) % n
+	var steps_rev := n - steps_cur
+	return steps_rev > steps_cur
 
 
 func _try_disrupt(t: int, p, persona: Dictionary, plive: float, known0: int, hp: int, max_hp: int, shells_left: int, focus: int) -> bool:
-	var hoard_w := float(persona["hoard"])
 	var patience_w := float(persona["patience"])
 
 	# 5a. 干扰器：严格检查 is_jammed 与合法目标
@@ -2619,10 +2648,14 @@ func _try_disrupt(t: int, p, persona: Dictionary, plive: float, known0: int, hp:
 					_queue_secondary(t, ITEM_JAMMER, jam_target, 0, 0, _pace_ms("secondary"))
 					return true
 
-	# 5b. 遥控器：仅 3 人及以上存活时评估是否反转回合顺序（同一手内最多用一次，避免反复反来反去白烧道具）
-	if _count(p, ITEM_REMOTE) > 0 and not _remote_used_this_shot and _remote_is_beneficial(t):
-		if randf() < clampf(0.70 - hoard_w * 0.25, 0.35, 0.85):
-			if _use_item(t, ITEM_REMOTE, "遥控器（反转顺序）"):
+	# 5b. 遥控器：仅 3 人及以上存活且能让目标对手更晚行动时主动使用（对桌/已靠后则先攒着；若本枪已稳杀该目标也不浪费）
+	if _count(p, ITEM_REMOTE) > 0 and not _remote_used_this_shot and _remote_is_beneficial(t, focus):
+		var fp = _seat_by_socket(focus) if focus >= 0 else null
+		var has_saw := bool(game_state.get("MAIN_barrel_sawed_off")) or _count(p, ITEM_HANDSAW) > 0
+		var sure_kill_focus := (known0 == LIVE or plive >= 0.999) and is_instance_valid(fp) and int(fp.health_current) <= (2 if has_saw else 1)
+		if not sure_kill_focus:
+			var target_label := String(_role(focus).get("label", "对手")) if focus >= 0 else "对手"
+			if _use_item(t, ITEM_REMOTE, "遥控器（反转顺序，延后%s）" % target_label):
 				_remote_used_this_shot = true
 				return true
 
@@ -3180,7 +3213,7 @@ func _pick_steal_target(t: int, p, prefer: int, invalid, plive: float, known0: i
 				continue
 			if invalid is Array and iid < invalid.size() and bool(invalid[iid]):
 				continue
-			var score := _steal_item_score(iid, p, plive, known0, hp, max_hp, shells_left, alive_count)
+			var score := _steal_item_score(iid, p, plive, known0, hp, max_hp, shells_left, alive_count, prefer)
 			if score <= 0.0:
 				continue
 			if s == prefer:
@@ -3191,7 +3224,7 @@ func _pick_steal_target(t: int, p, prefer: int, invalid, plive: float, known0: i
 	return best
 
 
-func _steal_item_score(item_id: int, p, plive: float, known0: int, hp: int, max_hp: int, shells_left: int, alive_count: int) -> float:
+func _steal_item_score(item_id: int, p, plive: float, known0: int, hp: int, max_hp: int, shells_left: int, alive_count: int, prefer: int = -1) -> float:
 	var s := int(p.socket_number) if is_instance_valid(p) else -1
 	match item_id:
 		ITEM_CIGARETTES:
@@ -3218,6 +3251,9 @@ func _steal_item_score(item_id: int, p, plive: float, known0: int, hp: int, max_
 		ITEM_INVERTER:
 			if _inverted_this_shot:
 				return 0.0
+			# Pinky 信念弹序剩余全是空弹时，不偷逆变器，全部打自己以保下轮先手
+			if String(_role(s).get("persona", "")) == "Pinky" and _believes_all_remaining_blank(s, shells_left):
+				return 0.0
 			if known0 == BLANK or plive <= 0.001:
 				return 1.00
 			if known0 == UNKNOWN and plive <= 0.30 and shells_left >= 2:
@@ -3236,7 +3272,7 @@ func _steal_item_score(item_id: int, p, plive: float, known0: int, hp: int, max_
 				return 0.0
 			return 0.65
 		ITEM_REMOTE:
-			if alive_count < 3 or _remote_used_this_shot or not _remote_is_beneficial(s):
+			if alive_count < 3 or _remote_used_this_shot or not _remote_is_beneficial(s, prefer):
 				return 0.0
 			return 0.55
 		_:
